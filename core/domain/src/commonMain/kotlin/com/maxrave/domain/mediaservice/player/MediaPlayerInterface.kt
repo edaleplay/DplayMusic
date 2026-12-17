@@ -2,10 +2,14 @@ package com.maxrave.domain.mediaservice.player
 
 import com.maxrave.domain.data.player.AudioEffects
 import com.maxrave.domain.data.player.AudioOutput
+import com.maxrave.domain.data.player.EightDEffect
 import com.maxrave.domain.data.player.GenericMediaItem
 import com.maxrave.domain.data.player.GenericPlaybackParameters
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+
+/** How many waveform bars [MediaPlayerInterface.loadWaveform] returns per second of audio. */
+const val WAVEFORM_BARS_PER_SECOND = 1.25f
 
 /**
  * Abstract interface for media player implementations
@@ -159,6 +163,15 @@ interface MediaPlayerInterface {
     var crossfadeSuppressed: Boolean
 
     /**
+     * Holds crossfade off while the sleep timer waits for the end of the track playing: a fade would
+     * bring the next one in, for up to 45 seconds with AutoMix, ahead of the stop. A flag of its own,
+     * because Listen Together writes [crossfadeSuppressed] whenever a room opens or closes.
+     */
+    var crossfadeHeldBySleepTimer: Boolean
+        get() = false
+        set(value) {}
+
+    /**
      * `mediaId`s of the tracks that came from the album currently loaded in the queue, or empty
      * when the queue is not an album.
      *
@@ -188,9 +201,9 @@ interface MediaPlayerInterface {
     ) = Unit
 
     /**
-     * Apply the delay/echo and reverb effects, or remove them.
+     * Apply the audio effects, or remove them.
      *
-     * A `null` member of [effects] means that effect is off, and [AudioEffects.NONE] removes both —
+     * A `null` member of [effects] means that effect is off, and [AudioEffects.NONE] removes them all —
      * the distinction matters because a backend can then drop the filter out of its chain entirely
      * rather than run a no-op convolution over every buffer.
      *
@@ -204,6 +217,13 @@ interface MediaPlayerInterface {
      */
     fun setAudioEffects(effects: AudioEffects) = Unit
 
+    /** Independent of EQ/echo/reverb. Null bypasses 8D without changing its saved controls. */
+    fun setEightD(effect: EightDEffect?) = Unit
+
+    /** A rejected native filter disables only the 8D controls, never the rest of playback. */
+    val eightDAvailable: StateFlow<Boolean>
+        get() = NO_EIGHT_D
+
     /**
      * The outputs this player can render into right now, with the one the sound is leaving by
      * marked [AudioOutput.isActive].
@@ -213,6 +233,21 @@ interface MediaPlayerInterface {
      */
     val audioOutputs: StateFlow<List<AudioOutput>>
         get() = NO_AUDIO_OUTPUTS
+
+    /**
+     * The output the sound is really leaving by, as the backend confirmed it: what an equalizer curve of
+     * its own hangs on. Null until one is known, which can take until playback starts. Unlike the active
+     * entry of [audioOutputs] it is never a guess.
+     */
+    val activeOutput: StateFlow<AudioOutput?>
+        get() = NO_ACTIVE_OUTPUT
+
+    /**
+     * Whether the computer's own output is muted or turned all the way down, for "Pause when muted"; null when
+     * that cannot be told. Nothing reports a change, so the caller asks again. Only Desktop answers: the Android
+     * and iOS handlers read the device volume themselves.
+     */
+    suspend fun readSystemOutputMuted(): Boolean? = null
 
     /**
      * Route playback to the output with [id], or back to the system's own choice when [id] is null.
@@ -234,6 +269,31 @@ interface MediaPlayerInterface {
      */
     fun refreshAudioOutputs() = Unit
 
+    /**
+     * How hard [mediaId]'s bass hits at [positionMs], 0..1, for the lyrics background's pulse (see
+     * [BassEnvelope]). 0 when this backend measures nothing (the default), or has not reached that part of
+     * the track yet. Cheap enough to ask every frame, and never starts work the caller waits on.
+     */
+    fun bassPulse(
+        mediaId: String,
+        positionMs: Long,
+    ): Float = 0f
+
+    /**
+     * The loudness outline of [mediaId]'s audio for the SoundCloud style's waveform: one value per
+     * 1 / [WAVEFORM_BARS_PER_SECOND] seconds of the track, each 0..1 against the track's loudest
+     * moment. Null when this backend cannot produce one (the default) or the audio could not be read.
+     *
+     * [onProgress] receives immutable snapshots as decoded audio becomes available. Zero slots mark
+     * undecoded ranges, e.g. after a seek. Android observes the active player's PCM until cancelled;
+     * a completed disk cache can return immediately. Desktop can return its completed measurement.
+     * Partial previews must not be saved as completed waveforms. Callbacks stop before return.
+     */
+    suspend fun loadWaveform(
+        mediaId: String,
+        onProgress: (FloatArray) -> Unit = {},
+    ): FloatArray? = null
+
     // Listener management
     fun addListener(listener: MediaPlayerListener)
 
@@ -245,3 +305,5 @@ interface MediaPlayerInterface {
 
 // What a backend that cannot list its outputs reports: nothing, and never anything else.
 private val NO_AUDIO_OUTPUTS: StateFlow<List<AudioOutput>> = MutableStateFlow(emptyList())
+private val NO_ACTIVE_OUTPUT: StateFlow<AudioOutput?> = MutableStateFlow(null)
+private val NO_EIGHT_D: StateFlow<Boolean> = MutableStateFlow(false)

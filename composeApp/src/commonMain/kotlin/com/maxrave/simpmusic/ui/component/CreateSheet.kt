@@ -8,12 +8,16 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.wrapContentHeight
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Card
@@ -47,9 +51,11 @@ import com.maxrave.simpmusic.expect.ui.PlatformBackdrop
 import com.maxrave.simpmusic.ui.icon.Add
 import com.maxrave.simpmusic.ui.icon.Groups
 import com.maxrave.simpmusic.ui.icon.PlaylistAdd
+import com.maxrave.simpmusic.ui.icon.Sensors
 import com.maxrave.simpmusic.ui.icon.Settings
 import com.maxrave.simpmusic.ui.icon.SimpIcons
 import com.maxrave.simpmusic.ui.navigation.destination.home.ListenTogetherDestination
+import com.maxrave.simpmusic.ui.navigation.destination.home.RadioBuilderDestination
 import com.maxrave.simpmusic.ui.theme.LocalLiquidGlassEnabled
 import com.maxrave.simpmusic.ui.theme.typo
 import com.maxrave.simpmusic.viewModel.SharedViewModel
@@ -60,16 +66,19 @@ import org.koin.compose.koinInject
 import simpmusic.composeapp.generated.resources.Res
 import simpmusic.composeapp.generated.resources.create
 import simpmusic.composeapp.generated.resources.create_playlist_description
+import simpmusic.composeapp.generated.resources.create_radio_description
 import simpmusic.composeapp.generated.resources.create_room_description
 import simpmusic.composeapp.generated.resources.create_room_live
 import simpmusic.composeapp.generated.resources.listen_together
 import simpmusic.composeapp.generated.resources.local_playlist
 import simpmusic.composeapp.generated.resources.playlist_name
 import simpmusic.composeapp.generated.resources.playlist_name_cannot_be_empty
+import simpmusic.composeapp.generated.resources.radio
 import simpmusic.composeapp.generated.resources.settings
 
 /**
- * The top-bar "+" (Spotify's Create): a local playlist or a Listen Together room.
+ * The top-bar "+" (Spotify's Create): a local playlist, a radio built from picked artists, or a
+ * Listen Together room.
  *
  * With liquid glass on it is a glass pill, shared with Settings when [onSettings] is given, like the
  * like/search/more pill on the playlist screens; [backdrop] must be a sibling of this, never an
@@ -89,7 +98,7 @@ fun CreateActions(
     val tint = MaterialTheme.colorScheme.onBackground
 
     val createButton: @Composable () -> Unit = {
-        Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
             if (LocalLiquidGlassEnabled.current) {
                 IconButton(onClick = { showCreate = true }) {
                     Icon(SimpIcons.Add, contentDescription = stringResource(Res.string.create), tint = tint)
@@ -114,7 +123,7 @@ fun CreateActions(
     }
     val settingsButton: @Composable () -> Unit = {
         if (onSettings != null) {
-            IconButton(onClick = onSettings) {
+            IconButton(onClick = onSettings, modifier = Modifier.size(44.dp)) {
                 Icon(SimpIcons.Settings, contentDescription = stringResource(Res.string.settings), tint = tint)
             }
         }
@@ -124,7 +133,8 @@ fun CreateActions(
         Row(
             modifier =
                 Modifier
-                    .height(48.dp)
+                    // 44dp, the Home avatar's size: Apple sizes a bar's avatar and glass buttons alike.
+                    .height(44.dp)
                     .liquidGlass(
                         backdrop,
                         RoundedCornerShape(24.dp),
@@ -151,6 +161,10 @@ fun CreateActions(
                 showCreate = false
                 showPlaylistName = true
             },
+            onRadio = {
+                showCreate = false
+                navController.navigate(RadioBuilderDestination)
+            },
             onListenTogether = {
                 showCreate = false
                 navController.navigate(ListenTogetherDestination)
@@ -171,6 +185,7 @@ private fun CreateSheet(
     liveRoom: Boolean,
     onDismiss: () -> Unit,
     onPlaylist: () -> Unit,
+    onRadio: () -> Unit,
     onListenTogether: () -> Unit,
 ) {
     ModalBottomSheet(
@@ -180,16 +195,12 @@ private fun CreateSheet(
         contentColor = Color.Transparent,
         dragHandle = null,
         scrimColor = Color.Black.copy(alpha = .5f),
+        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
     ) {
-        Card(
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .wrapContentHeight(),
-            shape = RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp),
-            colors = CardDefaults.cardColors().copy(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+        SheetSurface(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         ) {
-            Column(Modifier.padding(bottom = 16.dp)) {
+            Column(Modifier.padding(bottom = 8.dp)) {
                 SheetHandle()
                 Text(
                     text = stringResource(Res.string.create),
@@ -203,18 +214,25 @@ private fun CreateSheet(
                     onClick = onPlaylist,
                 )
                 CreateRow(
+                    icon = SimpIcons.Sensors,
+                    title = stringResource(Res.string.radio),
+                    subtitle = stringResource(Res.string.create_radio_description),
+                    onClick = onRadio,
+                )
+                CreateRow(
                     icon = SimpIcons.Groups,
                     title = stringResource(Res.string.listen_together),
                     subtitle = stringResource(if (liveRoom) Res.string.create_room_live else Res.string.create_room_description),
                     onClick = onListenTogether,
                 )
+                EndOfModalBottomSheet()
             }
         }
     }
 }
 
 @Composable
-private fun CreateRow(
+internal fun CreateRow(
     icon: ImageVector,
     title: String,
     subtitle: String,
@@ -247,7 +265,7 @@ private fun CreateRow(
 }
 
 @Composable
-private fun SheetHandle() {
+internal fun SheetHandle() {
     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Spacer(modifier = Modifier.height(5.dp))
@@ -285,17 +303,16 @@ fun CreateLocalPlaylistSheet(
         contentColor = Color.Transparent,
         dragHandle = null,
         scrimColor = Color.Black.copy(alpha = .5f),
+        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
     ) {
-        Card(
-            modifier =
-                Modifier
-                    .fillMaxWidth()
-                    .wrapContentHeight(),
-            shape = RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp),
-            colors = CardDefaults.cardColors().copy(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+        SheetSurface(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         ) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
+                // The sheet is handed no insets, so nothing else lifts the field above the keyboard.
+                // Navigation bars are left out: EndOfModalBottomSheet already pads for them.
+                modifier = Modifier.windowInsetsPadding(WindowInsets.ime.exclude(WindowInsets.navigationBars)),
             ) {
                 SheetHandle()
                 OutlinedTextField(
@@ -329,6 +346,7 @@ fun CreateLocalPlaylistSheet(
                 ) {
                     Text(text = stringResource(Res.string.create))
                 }
+                EndOfModalBottomSheet()
             }
         }
     }

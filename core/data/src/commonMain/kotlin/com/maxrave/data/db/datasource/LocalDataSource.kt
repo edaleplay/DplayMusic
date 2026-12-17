@@ -1,14 +1,24 @@
 package com.maxrave.data.db.datasource
 
+import com.maxrave.domain.data.model.genre.SongGenre
+import com.maxrave.data.db.Converters
 import DatabaseDao
 import com.maxrave.data.db.MusicDatabase
+import com.maxrave.data.librarysync.SyncChangeRecorder
+import com.maxrave.data.librarysync.SyncKind
+import com.maxrave.data.librarysync.newSyncId
 import com.maxrave.domain.data.entities.AlbumEntity
 import com.maxrave.domain.data.entities.ArtistEntity
 import com.maxrave.domain.data.entities.ArtistMotionEntity
 import com.maxrave.domain.data.entities.AutoEqCurveEntity
 import com.maxrave.domain.data.entities.AutoEqEntryEntity
 import com.maxrave.domain.data.entities.AutoEqIndexMetaEntity
+import com.maxrave.domain.data.entities.BlockedArtistEntity
+import com.maxrave.domain.data.entities.BlockedSongEntity
+import com.maxrave.domain.data.entities.DeletedLyricsEntity
 import com.maxrave.domain.data.entities.EpisodeEntity
+import com.maxrave.domain.data.entities.EqualizerOutputEntity
+import com.maxrave.domain.data.entities.EqualizerPresetEntity
 import com.maxrave.domain.data.entities.FollowedArtistSingleAndAlbum
 import com.maxrave.domain.data.entities.GoogleAccountEntity
 import com.maxrave.domain.data.entities.LocalPlaylistEntity
@@ -16,9 +26,11 @@ import com.maxrave.domain.data.entities.LyricsEntity
 import com.maxrave.domain.data.entities.NewFormatEntity
 import com.maxrave.domain.data.entities.NotificationEntity
 import com.maxrave.domain.data.entities.PairSongLocalPlaylist
+import com.maxrave.domain.data.entities.PlaybackPositionEntity
 import com.maxrave.domain.data.entities.PlaylistEntity
 import com.maxrave.domain.data.entities.PodcastsEntity
 import com.maxrave.domain.data.entities.QueueEntity
+import com.maxrave.domain.data.entities.RecognizedSongEntity
 import com.maxrave.domain.data.entities.SearchHistory
 import com.maxrave.domain.data.entities.SetVideoIdEntity
 import com.maxrave.domain.data.entities.SongEntity
@@ -30,6 +42,7 @@ import com.maxrave.domain.extension.now
 import com.maxrave.domain.utils.FilterState
 import com.maxrave.domain.utils.isLive
 import kotlinx.datetime.LocalDateTime
+import com.maxrave.domain.data.entities.PendingDownloadEntity
 
 /** SQLite caps bind parameters per statement; stay well under it when deleting in bulk. */
 private const val DELETE_BATCH_SIZE = 400
@@ -47,6 +60,8 @@ private const val PLACEHOLDER_ALBUM_NAME = "Album"
 internal class LocalDataSource(
     private val databaseDao: DatabaseDao,
     private val musicDatabase: MusicDatabase,
+    // Every write to an item library sync carries also tells this, which notes it only while paired.
+    private val syncRecorder: SyncChangeRecorder,
 ) {
     suspend fun checkpoint() = databaseDao.checkpoint()
 
@@ -175,6 +190,11 @@ internal class LocalDataSource(
 
     fun getSongAsFlow(videoId: String) = databaseDao.getSongAsFlow(videoId)
 
+    suspend fun updateSongGenres(
+        videoId: String,
+        genres: List<SongGenre>,
+    ) = databaseDao.updateSongGenres(videoId, genres)
+
     /**
      * Every path that stores a track funnels through here — playback, playlist browsing, the
      * now-playing sheet, local playlist edits — which is why the self-repair below lives at this
@@ -247,6 +267,11 @@ internal class LocalDataSource(
         videoId: String,
     ) = databaseDao.updateVideoTypeSongEntity(videoType, videoId)
 
+    suspend fun updateSongLikeStatus(
+        likeStatus: String,
+        videoId: String,
+    ) = databaseDao.updateSongLikeStatus(likeStatus, videoId)
+
     suspend fun updateListenCount(videoId: String) = databaseDao.updateTotalPlayTime(videoId)
 
     suspend fun resetTotalPlayTime(videoId: String) = databaseDao.resetTotalPlayTime(videoId)
@@ -264,7 +289,10 @@ internal class LocalDataSource(
     suspend fun updateLiked(
         liked: Int,
         videoId: String,
-    ) = databaseDao.updateLiked(liked, videoId)
+    ) {
+        databaseDao.updateLiked(liked, videoId)
+        syncRecorder.flag(SyncKind.SONG_LIKE, videoId, liked == 1)
+    }
 
     suspend fun updateDurationSeconds(
         durationSeconds: Int,
@@ -317,7 +345,10 @@ internal class LocalDataSource(
     suspend fun updateFollowed(
         followed: Int,
         channelId: String,
-    ) = databaseDao.updateFollowed(followed, channelId)
+    ) {
+        databaseDao.updateFollowed(followed, channelId)
+        syncRecorder.flag(SyncKind.ARTIST_FOLLOW, channelId, followed == 1)
+    }
 
     suspend fun getArtist(channelId: String) = databaseDao.getArtist(channelId)
 
@@ -341,7 +372,10 @@ internal class LocalDataSource(
     suspend fun updateAlbumLiked(
         liked: Int,
         albumId: String,
-    ) = databaseDao.updateAlbumLiked(liked, albumId)
+    ) {
+        databaseDao.updateAlbumLiked(liked, albumId)
+        syncRecorder.flag(SyncKind.ALBUM_LIKE, albumId, liked == 1)
+    }
 
     suspend fun getAlbum(albumId: String) = databaseDao.getAlbum(albumId)
 
@@ -376,7 +410,10 @@ internal class LocalDataSource(
     suspend fun updatePlaylistLiked(
         liked: Int,
         playlistId: String,
-    ) = databaseDao.updatePlaylistLiked(liked, playlistId)
+    ) {
+        databaseDao.updatePlaylistLiked(liked, playlistId)
+        syncRecorder.flag(SyncKind.PLAYLIST_LIKE, playlistId, liked == 1)
+    }
 
     suspend fun getPlaylist(playlistId: String) = databaseDao.getPlaylist(playlistId)
 
@@ -398,6 +435,22 @@ internal class LocalDataSource(
         playlistId: String,
     ) = databaseDao.updatePlaylistDownloadState(downloadState, playlistId)
 
+    suspend fun getDownloadedPlaylists(
+        limit: Int,
+        offset: Int,
+    ) = databaseDao.getDownloadedPlaylists(limit, offset)
+
+    suspend fun getDownloadingPlaylists(
+        limit: Int,
+        offset: Int,
+    ) = databaseDao.getDownloadingPlaylists(limit, offset)
+
+    /** True when the playlist was still downloaded and its song list was written. */
+    suspend fun updateDownloadedPlaylistTracks(
+        playlistId: String,
+        tracks: List<String>,
+    ): Boolean = databaseDao.updateDownloadedPlaylistTracks(playlistId, Converters().fromArrayList(tracks).orEmpty(), tracks.size) > 0
+
     suspend fun getAllLocalPlaylists(
         limit: Int,
         offset: Int,
@@ -416,24 +469,49 @@ internal class LocalDataSource(
 
     suspend fun getLocalPlaylist(id: Long) = databaseDao.getLocalPlaylist(id)
 
-    suspend fun insertLocalPlaylist(localPlaylist: LocalPlaylistEntity) = databaseDao.insertLocalPlaylist(localPlaylist)
+    // Every new playlist gets its library-sync identity at birth; see LocalPlaylistEntity.syncId.
+    suspend fun insertLocalPlaylist(localPlaylist: LocalPlaylistEntity): Long {
+        val id = databaseDao.insertLocalPlaylist(localPlaylist.withSyncId())
+        if (id != -1L) syncRecorder.playlistMeta(id)
+        return id
+    }
 
     suspend fun insertLocalPlaylistWithTracks(
         localPlaylist: LocalPlaylistEntity,
         videoIds: List<String>,
-    ) = databaseDao.insertLocalPlaylistWithTracks(localPlaylist, videoIds)
+    ): Long {
+        val id = databaseDao.insertLocalPlaylistWithTracks(localPlaylist.withSyncId(), videoIds)
+        if (id != -1L) {
+            syncRecorder.playlistMeta(id)
+            videoIds.distinct().forEach { syncRecorder.playlistTrack(id, it, inPlaylist = true) }
+        }
+        return id
+    }
 
-    suspend fun deleteLocalPlaylist(id: Long) = databaseDao.deleteLocalPlaylist(id)
+    suspend fun deleteLocalPlaylist(id: Long) {
+        // Read first: once the row is gone there is no syncId left to tell the other device.
+        val syncId = if (syncRecorder.active()) databaseDao.getLocalPlaylist(id)?.syncId else null
+        databaseDao.deleteLocalPlaylist(id)
+        syncId?.let { syncRecorder.playlistDeleted(it) }
+    }
 
     suspend fun updateLocalPlaylistTitle(
         title: String,
         id: Long,
-    ) = databaseDao.updateLocalPlaylistTitle(title, id)
+    ) {
+        databaseDao.updateLocalPlaylistTitle(title, id)
+        syncRecorder.playlistMeta(id)
+    }
 
     suspend fun updateLocalPlaylistThumbnail(
         thumbnail: String,
         id: Long,
-    ) = databaseDao.updateLocalPlaylistThumbnail(thumbnail, id)
+    ) {
+        databaseDao.updateLocalPlaylistThumbnail(thumbnail, id)
+        syncRecorder.playlistMeta(id)
+    }
+
+    private fun LocalPlaylistEntity.withSyncId() = if (syncId == null) copy(syncId = newSyncId()) else this
 
     suspend fun updateLocalPlaylistTracks(
         tracks: List<String>,
@@ -461,7 +539,10 @@ internal class LocalDataSource(
     suspend fun updateLocalPlaylistYouTubePlaylistId(
         id: Long,
         ytId: String?,
-    ) = databaseDao.updateLocalPlaylistYouTubePlaylistId(id, ytId)
+    ) {
+        databaseDao.updateLocalPlaylistYouTubePlaylistId(id, ytId)
+        syncRecorder.playlistWhole(id)
+    }
 
     suspend fun updateLocalPlaylistYouTubePlaylistSyncState(
         id: Long,
@@ -475,6 +556,87 @@ internal class LocalDataSource(
     suspend fun getSavedLyrics(videoId: String) = databaseDao.getLyrics(videoId)
 
     suspend fun insertLyrics(lyrics: LyricsEntity) = databaseDao.insertLyrics(lyrics)
+
+    suspend fun clearPickedLyrics(videoId: String) = databaseDao.clearPickedLyrics(videoId)
+
+    suspend fun deleteLyrics(videoId: String) = databaseDao.deleteLyrics(videoId)
+
+    suspend fun deleteTranslatedLyrics(videoId: String) = databaseDao.deleteTranslatedLyrics(videoId)
+
+    suspend fun insertDeletedLyrics(deletedLyrics: DeletedLyricsEntity) = databaseDao.insertDeletedLyrics(deletedLyrics)
+
+    suspend fun isLyricsDeleted(
+        videoId: String,
+        provider: String,
+        lyricsId: String,
+    ) = databaseDao.isLyricsDeleted(videoId, provider, lyricsId)
+
+    fun getPendingDownloads() = databaseDao.getPendingDownloads()
+
+    suspend fun getPendingDownloadsByReason(reason: Int) = databaseDao.getPendingDownloadsByReason(reason)
+
+    suspend fun insertPendingDownload(download: PendingDownloadEntity) = databaseDao.insertPendingDownload(download)
+
+    suspend fun deletePendingDownload(videoId: String) = databaseDao.deletePendingDownload(videoId)
+
+    suspend fun deletePendingDownloadsByReason(reason: Int) = databaseDao.deletePendingDownloadsByReason(reason)
+
+    suspend fun deleteAllPendingDownloads() = databaseDao.deleteAllPendingDownloads()
+
+    fun getBlockedSongs() = databaseDao.getBlockedSongs()
+
+    suspend fun insertBlockedSong(song: BlockedSongEntity) = databaseDao.insertBlockedSong(song)
+
+    suspend fun deleteBlockedSong(videoId: String) = databaseDao.deleteBlockedSong(videoId)
+
+    fun getBlockedArtists() = databaseDao.getBlockedArtists()
+
+    suspend fun setArtistBlocked(
+        artist: BlockedArtistEntity,
+        blocked: Boolean,
+    ) = databaseDao.setArtistBlocked(artist, blocked)
+
+    fun getPlaybackPositions() = databaseDao.getPlaybackPositions()
+
+    /** Saves [position] and drops all but the [limit] saved last. */
+    suspend fun savePlaybackPosition(
+        position: PlaybackPositionEntity,
+        limit: Int,
+    ) {
+        databaseDao.insertPlaybackPosition(position)
+        databaseDao.keepNewestPlaybackPositions(limit)
+    }
+
+    suspend fun deletePlaybackPosition(videoId: String) = databaseDao.deletePlaybackPosition(videoId)
+
+    fun getRecognizedSongs() = databaseDao.getRecognizedSongs()
+
+    /** Saves [song] and drops all but the [limit] recognized last. */
+    suspend fun saveRecognizedSong(
+        song: RecognizedSongEntity,
+        limit: Int,
+    ) {
+        databaseDao.insertRecognizedSong(song)
+        databaseDao.keepNewestRecognizedSongs(limit)
+    }
+
+    suspend fun deleteRecognizedSong(
+        title: String,
+        artist: String,
+    ) = databaseDao.deleteRecognizedSong(title, artist)
+
+    suspend fun deleteRecognizedSongs() = databaseDao.deleteRecognizedSongs()
+
+    fun getEqualizerPresets() = databaseDao.getEqualizerPresets()
+
+    suspend fun saveEqualizerPreset(preset: EqualizerPresetEntity) = databaseDao.insertEqualizerPreset(preset)
+
+    suspend fun deleteEqualizerPreset(name: String) = databaseDao.deleteEqualizerPreset(name)
+
+    /** Null while [outputKey] has no curve of its own. */
+    fun getEqualizerOutput(outputKey: String) = databaseDao.getEqualizerOutput(outputKey)
+
+    suspend fun saveEqualizerOutput(output: EqualizerOutputEntity) = databaseDao.insertEqualizerOutput(output)
 
     suspend fun getPreparingSongs(
         limit: Int,
@@ -504,7 +666,10 @@ internal class LocalDataSource(
 
     suspend fun getLocalPlaylistByYoutubePlaylistId(playlistId: String) = databaseDao.getLocalPlaylistByYoutubePlaylistId(playlistId)
 
-    suspend fun insertSetVideoId(setVideoIdEntity: SetVideoIdEntity) = databaseDao.insertSetVideoId(setVideoIdEntity)
+    suspend fun insertSetVideoId(setVideoIdEntity: SetVideoIdEntity) {
+        databaseDao.insertSetVideoId(setVideoIdEntity)
+        syncRecorder.setVideoIdAdded(setVideoIdEntity.videoId, setVideoIdEntity.youtubePlaylistId)
+    }
 
     suspend fun getSetVideoId(
         videoId: String,
@@ -516,10 +681,16 @@ internal class LocalDataSource(
         youtubePlaylistId: String,
     ) = databaseDao.deleteSetVideoId(videoId, youtubePlaylistId)
 
-    suspend fun insertPairSongLocalPlaylist(pairSongLocalPlaylist: PairSongLocalPlaylist) =
+    suspend fun insertPairSongLocalPlaylist(pairSongLocalPlaylist: PairSongLocalPlaylist) {
         databaseDao.insertPairSongLocalPlaylist(pairSongLocalPlaylist)
+        syncRecorder.playlistTrack(pairSongLocalPlaylist.playlistId, pairSongLocalPlaylist.songId, inPlaylist = true)
+    }
 
-    suspend fun unsyncLocalPlaylist(id: Long) = databaseDao.unsyncLocalPlaylist(id)
+    suspend fun unsyncLocalPlaylist(id: Long) {
+        databaseDao.unsyncLocalPlaylist(id)
+        // The playlist row now carries no link, so the other device unlinks it too.
+        syncRecorder.playlistMeta(id)
+    }
 
     suspend fun getPlaylistPairOfSong(
         videoId: String,
@@ -536,10 +707,10 @@ internal class LocalDataSource(
         offset,
     )
 
-    suspend fun getPlaylistPairSongByListPosition(
+    suspend fun getPlaylistPairSongByRowIds(
         playlistId: Long,
-        listPosition: List<Int>,
-    ) = databaseDao.getPlaylistPairSongByListPosition(playlistId, listPosition)
+        rowIds: List<Int>,
+    ) = databaseDao.getPlaylistPairSongByRowIds(playlistId, rowIds)
 
     /**
      * Search one local playlist by title or artist.
@@ -600,17 +771,24 @@ internal class LocalDataSource(
         playlistId: Long,
         fromIndex: Int,
         toIndex: Int,
-    ) = databaseDao.moveSongInPlaylist(playlistId, fromIndex, toIndex)
+    ): Boolean {
+        val moved = databaseDao.moveSongInPlaylist(playlistId, fromIndex, toIndex)
+        if (moved) syncRecorder.playlistOrder(playlistId)
+        return moved
+    }
 
     suspend fun editPositionOfSongInPlaylist(
         playlistId: Long,
         videoId: String,
         newPosition: Int,
-    ) = databaseDao.editPositionOfSongInPlaylist(
-        playlistId,
-        videoId,
-        newPosition,
-    )
+    ) {
+        databaseDao.editPositionOfSongInPlaylist(
+            playlistId,
+            videoId,
+            newPosition,
+        )
+        syncRecorder.playlistOrder(playlistId)
+    }
 
     suspend fun getAllPlaylistPairSongByPosition(playlistId: Long) =
         databaseDao.getAllPlaylistPairSongByPosition(playlistId)
@@ -630,7 +808,31 @@ internal class LocalDataSource(
     suspend fun deletePairSongLocalPlaylist(
         playlistId: Long,
         videoId: String,
-    ) = databaseDao.deletePairSongLocalPlaylist(playlistId, videoId)
+    ) {
+        databaseDao.deletePairSongLocalPlaylist(playlistId, videoId)
+        syncRecorder.playlistTrack(playlistId, videoId, inPlaylist = false)
+    }
+
+    /**
+     * Removes exactly the row [pairId]. Library sync tracks a song as in the playlist or not, so it
+     * hears the song left only once its last copy is gone; dropping one of several copies only
+     * moves the order.
+     *
+     * @return false when the row no longer exists.
+     */
+    suspend fun removePairSongFromLocalPlaylist(
+        playlistId: Long,
+        videoId: String,
+        pairId: Int,
+    ): Boolean {
+        val lastCopy = databaseDao.removePairSongFromLocalPlaylist(playlistId, videoId, pairId) ?: return false
+        if (lastCopy) {
+            syncRecorder.playlistTrack(playlistId, videoId, inPlaylist = false)
+        } else {
+            syncRecorder.playlistOrder(playlistId)
+        }
+        return true
+    }
 
     suspend fun getGoogleAccounts() = databaseDao.getAllGoogleAccount()
 
@@ -728,7 +930,9 @@ internal class LocalDataSource(
                     isFavorite = isFavorite,
                     favoriteTime = if (isFavorite) now() else null,
                 )
-            return databaseDao.insertPodcast(updatedPodcast) > 0
+            val saved = databaseDao.insertPodcast(updatedPodcast) > 0
+            if (saved) syncRecorder.flag(SyncKind.PODCAST_FAVORITE, podcastId, isFavorite)
+            return saved
         } else {
             return false
         }

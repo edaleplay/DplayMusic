@@ -2,6 +2,8 @@ package com.maxrave.data.db
 
 import DatabaseDao
 import androidx.room.AutoMigration
+import androidx.room.ConstructedBy
+import androidx.room.RoomDatabaseConstructor
 import androidx.room.Database
 import androidx.room.RoomDatabase
 import androidx.room.TypeConverters
@@ -13,7 +15,12 @@ import com.maxrave.domain.data.entities.ArtistMotionEntity
 import com.maxrave.domain.data.entities.AutoEqCurveEntity
 import com.maxrave.domain.data.entities.AutoEqEntryEntity
 import com.maxrave.domain.data.entities.AutoEqIndexMetaEntity
+import com.maxrave.domain.data.entities.BlockedArtistEntity
+import com.maxrave.domain.data.entities.BlockedSongEntity
+import com.maxrave.domain.data.entities.DeletedLyricsEntity
 import com.maxrave.domain.data.entities.EpisodeEntity
+import com.maxrave.domain.data.entities.EqualizerOutputEntity
+import com.maxrave.domain.data.entities.EqualizerPresetEntity
 import com.maxrave.domain.data.entities.FollowedArtistSingleAndAlbum
 import com.maxrave.domain.data.entities.GoogleAccountEntity
 import com.maxrave.domain.data.entities.LocalPlaylistEntity
@@ -21,9 +28,11 @@ import com.maxrave.domain.data.entities.LyricsEntity
 import com.maxrave.domain.data.entities.NewFormatEntity
 import com.maxrave.domain.data.entities.NotificationEntity
 import com.maxrave.domain.data.entities.PairSongLocalPlaylist
+import com.maxrave.domain.data.entities.PlaybackPositionEntity
 import com.maxrave.domain.data.entities.PlaylistEntity
 import com.maxrave.domain.data.entities.PodcastsEntity
 import com.maxrave.domain.data.entities.QueueEntity
+import com.maxrave.domain.data.entities.RecognizedSongEntity
 import com.maxrave.domain.data.entities.SearchHistory
 import com.maxrave.domain.data.entities.SetVideoIdEntity
 import com.maxrave.domain.data.entities.SongEntity
@@ -32,6 +41,8 @@ import com.maxrave.domain.data.entities.TranslatedLyricsEntity
 import com.maxrave.domain.data.entities.YourYouTubePlaylistList
 import com.maxrave.domain.data.entities.analytics.EventArtistEntity
 import com.maxrave.domain.data.entities.analytics.PlaybackEventEntity
+import com.maxrave.domain.data.entities.sync.SyncChangeEntity
+import com.maxrave.domain.data.entities.PendingDownloadEntity
 
 @Database(
     entities = [
@@ -41,9 +52,11 @@ import com.maxrave.domain.data.entities.analytics.PlaybackEventEntity
         NotificationEntity::class, TranslatedLyricsEntity::class, PodcastsEntity::class, EpisodeEntity::class,
         YourYouTubePlaylistList::class, PlaybackEventEntity::class, EventArtistEntity::class,
         AutoEqEntryEntity::class, AutoEqIndexMetaEntity::class, AutoEqCurveEntity::class,
-        ArtistMotionEntity::class
+        ArtistMotionEntity::class, SyncChangeEntity::class, DeletedLyricsEntity::class,
+        BlockedSongEntity::class, BlockedArtistEntity::class, PlaybackPositionEntity::class, RecognizedSongEntity::class,
+        EqualizerPresetEntity::class, EqualizerOutputEntity::class, PendingDownloadEntity::class,
     ],
-    version = 27,
+    version = 34,
     exportSchema = true,
     autoMigrations = [
         AutoMigration(from = 2, to = 3), AutoMigration(
@@ -98,11 +111,47 @@ import com.maxrave.domain.data.entities.analytics.PlaybackEventEntity
         AutoMigration(26, 27),
         AutoMigration(25, 27),
         AutoMigration(24, 27),
+        // 28 is library sync (#2663): the sync_change table, plus nullable syncId columns (each with a
+        // unique index, which SQLite lets hold any number of NULLs) on local_playlist and
+        // playback_event, and playback_event.deviceId. Only additions, so Room generates it.
+        AutoMigration(27, 28),
+        AutoMigration(26, 28),
+        AutoMigration(25, 28),
+        // 29 adds deleted_lyrics, the lyrics the user deleted. One new table and nothing else.
+        AutoMigration(28, 29),
+        AutoMigration(27, 29),
+        AutoMigration(26, 29),
+        // 30 adds lyrics.pickedFrom and lyrics.pickedId, both nullable: the copy the user picked, and where from.
+        AutoMigration(29, 30),
+        AutoMigration(28, 30),
+        AutoMigration(27, 30),
+        // 31 adds blocked_song, blocked_artist, playback_position and recognized_song. Four new tables and nothing else.
+        AutoMigration(30, 31),
+        AutoMigration(29, 31),
+        AutoMigration(28, 31),
+        // 32 adds equalizer_preset and equalizer_output. Two new tables and nothing else.
+        AutoMigration(31, 32),
+        AutoMigration(30, 32),
+        AutoMigration(29, 32),
+        // 33 adds pending_download, the downloads paused or failed until Resume or Retry. One new table and nothing else.
+        AutoMigration(32, 33),
+        AutoMigration(31, 33),
+        AutoMigration(30, 33),
+        AutoMigration(29, 33),
+        // 34 adds song.genres, nullable, nothing else: YouTube Music's genre chips per song, null until looked up.
+        AutoMigration(33, 34),
+        AutoMigration(32, 34),
+        AutoMigration(31, 34),
+        AutoMigration(30, 34),
+        AutoMigration(29, 34),
     ],
 )
+@ConstructedBy(MusicDatabaseConstructor::class)
 @TypeConverters(Converters::class)
 abstract class MusicDatabase : RoomDatabase() {
     abstract fun getDatabaseDao(): DatabaseDao
+
+    abstract fun getSyncDao(): SyncDao
 
     /**
      * Rewrite the database file so the pages a bulk delete freed go back to the filesystem.
@@ -121,8 +170,23 @@ abstract class MusicDatabase : RoomDatabase() {
     suspend fun vacuum() {
         useWriterConnection { it.execSQL("VACUUM") }
     }
+
+    /**
+     * Writes a consistent copy of the whole database to [path] with `VACUUM INTO`, which reads inside one
+     * transaction and so never copies a half-written state. Library sync takes one before a merge that
+     * deletes something. Needs the writer connection for the same reason as [vacuum], and the bundled
+     * SQLite every platform uses here, since `VACUUM INTO` arrived in SQLite 3.27.
+     */
+    suspend fun backupTo(path: String) {
+        val quoted = path.replace("'", "''")
+        useWriterConnection { it.execSQL("VACUUM INTO '$quoted'") }
+    }
 }
 
 expect fun getDatabaseBuilder(converters: Converters): RoomDatabase.Builder<MusicDatabase>
 
 expect fun getDatabasePath(): String
+@Suppress("KotlinNoActualForExpect")
+expect object MusicDatabaseConstructor : RoomDatabaseConstructor<MusicDatabase> {
+    override fun initialize(): MusicDatabase
+}

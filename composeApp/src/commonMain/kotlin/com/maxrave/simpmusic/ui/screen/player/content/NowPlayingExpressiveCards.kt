@@ -10,7 +10,6 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.MarqueeAnimationMode
 import androidx.compose.foundation.background
-import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -35,6 +34,7 @@ import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CardDefaults
@@ -83,7 +83,9 @@ import com.maxrave.simpmusic.expect.ui.MediaPlayerViewWithSubtitle
 import com.maxrave.simpmusic.expect.ui.toImageBitmap
 import com.maxrave.simpmusic.extension.LeftToRight
 import com.maxrave.simpmusic.extension.parseTimestampToMilliseconds
+import com.maxrave.simpmusic.extension.mouseDragScroll
 import com.maxrave.simpmusic.extension.smoothScrimBrush
+import com.maxrave.simpmusic.extension.titleMarquee
 import com.maxrave.simpmusic.getPlatform
 import com.maxrave.simpmusic.ui.component.AIBadge
 import com.maxrave.simpmusic.ui.component.DescriptionView
@@ -114,14 +116,18 @@ import org.jetbrains.compose.resources.stringResource
 import simpmusic.composeapp.generated.resources.Res
 import simpmusic.composeapp.generated.resources.artists
 import simpmusic.composeapp.generated.resources.description
+import simpmusic.composeapp.generated.resources.kugou
 import simpmusic.composeapp.generated.resources.like_and_dislike
 import simpmusic.composeapp.generated.resources.line_synced
+import simpmusic.composeapp.generated.resources.lrc_red
 import simpmusic.composeapp.generated.resources.lyrics
 import simpmusic.composeapp.generated.resources.lyrics_offset
+import simpmusic.composeapp.generated.resources.lyrics_provided_by
 import simpmusic.composeapp.generated.resources.lyrics_provider_betterlyrics
 import simpmusic.composeapp.generated.resources.lyrics_provider_lrc
 import simpmusic.composeapp.generated.resources.lyrics_provider_simpmusic
 import simpmusic.composeapp.generated.resources.lyrics_provider_youtube
+import simpmusic.composeapp.generated.resources.netease
 import simpmusic.composeapp.generated.resources.offline_mode
 import simpmusic.composeapp.generated.resources.published_at
 import simpmusic.composeapp.generated.resources.rate_lyrics
@@ -729,6 +735,18 @@ internal fun ExpressiveBelowTheFold(
                                         stringResource(Res.string.lyrics_provider_betterlyrics)
                                     }
 
+                                    LyricsProvider.LRC_RED -> {
+                                        stringResource(Res.string.lyrics_provided_by, stringResource(Res.string.lrc_red))
+                                    }
+
+                                    LyricsProvider.KUGOU -> {
+                                        stringResource(Res.string.lyrics_provided_by, stringResource(Res.string.kugou))
+                                    }
+
+                                    LyricsProvider.NETEASE -> {
+                                        stringResource(Res.string.lyrics_provided_by, stringResource(Res.string.netease))
+                                    }
+
                                     else -> {
                                         ""
                                     }
@@ -846,7 +864,7 @@ internal fun ExpressiveBelowTheFold(
                         text =
                             stringResource(
                                 Res.string.view_count,
-                                "%,d".format(state.screenData.songInfoData?.viewCount),
+                                com.maxrave.simpmusic.extension.formatGroupedNumber(state.screenData.songInfoData?.viewCount),
                             ),
                         style = typo().labelMedium,
                         color = Color.White,
@@ -976,12 +994,17 @@ internal fun ExpressiveCollapsedToolbar(
                                         .fillMaxWidth()
                                         .wrapContentHeight(
                                             align = Alignment.CenterVertically,
-                                        ).basicMarquee(
+                                        ).titleMarquee(
                                             iterations = Int.MAX_VALUE,
                                             animationMode = MarqueeAnimationMode.Immediately,
                                         ).focusable(),
                             )
-                            LazyRow(verticalAlignment = Alignment.CenterVertically) {
+                            val artistRowState = rememberLazyListState()
+                            LazyRow(
+                                modifier = Modifier.mouseDragScroll(artistRowState),
+                                state = artistRowState,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
                                 item {
                                     AnimatedVisibility(visible = state.screenData.isExplicit) {
                                         ExplicitBadge(
@@ -1004,7 +1027,7 @@ internal fun ExpressiveCollapsedToolbar(
                                                 .fillMaxWidth()
                                                 .wrapContentHeight(
                                                     align = Alignment.CenterVertically,
-                                                ).basicMarquee(
+                                                ).titleMarquee(
                                                     iterations = Int.MAX_VALUE,
                                                     animationMode = MarqueeAnimationMode.Immediately,
                                                 ).focusable(),

@@ -24,7 +24,9 @@ val androidAppDir = rootProject.file("androidApp")
 
 android {
     namespace = "com.maxrave.simpmusic"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) { minorApiLevel = 2 }
+    }
 
     defaultConfig {
         applicationId = "com.spotify.music"
@@ -184,7 +186,8 @@ sentry {
             }
         authToken.set(token ?: "")
         includeProguardMapping.set(true)
-        autoUploadProguardMapping.set(true)
+        // Pull requests from forks get no secrets: build without uploading instead of failing on a 401.
+        autoUploadProguardMapping.set(!token.isNullOrBlank())
     } else {
         includeProguardMapping.set(false)
         autoUploadProguardMapping.set(false)

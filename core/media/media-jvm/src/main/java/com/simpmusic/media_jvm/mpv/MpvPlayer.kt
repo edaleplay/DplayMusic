@@ -1,6 +1,8 @@
 package com.simpmusic.media_jvm.mpv
 
 import com.maxrave.domain.data.player.AudioEffects
+import com.maxrave.domain.data.player.EightDEffect
+import com.maxrave.domain.data.player.EightDOrbit
 import com.maxrave.logger.Logger
 import com.sun.jna.Memory
 import com.sun.jna.Pointer
@@ -41,6 +43,12 @@ open class MpvPlayerEventAdapter {
 
     /** `MPV_EVENT_PLAYBACK_RESTART` combined with observed `pause` == false. */
     open fun playing(player: MpvPlayer) {}
+
+    /** Every `MPV_EVENT_PLAYBACK_RESTART`, seeks and `loop-file` wraps included; [playing] is deduplicated. */
+    open fun restarted(player: MpvPlayer) {}
+
+    /** `MPV_EVENT_SEEK`: sent right after mpv reset the filters for a seek or a `loop-file` wrap. */
+    open fun seeking(player: MpvPlayer) {}
 
     /** Observed `pause` == true. */
     open fun paused(player: MpvPlayer) {}
@@ -139,6 +147,14 @@ class MpvPlayer private constructor(
          * change addresses — see [setReverbMix].
          */
         private const val FX_REVERB_LABEL = "simpFxReverb"
+        private const val FX_MODULATION_LABEL = "simpFxModulation"
+        private const val FX_DISTORTION_LABEL = "simpFxDistortion"
+        private const val FX_CROSSFEED_LABEL = "simpFxCrossfeed"
+        private const val FX_NIGHT_LABEL = "simpFxNight"
+        private const val OUTPUT_MIX_LABEL = "simpOutputMix"
+        private const val EIGHT_D_LABEL = "simp8D"
+        private const val EIGHT_D_TEMPO_LABEL = "simp8DTempo"
+        private const val SYNC_GUARD_NANOS = 500_000_000L
 
         /**
          * Set once this libmpv has proven it cannot build the convolution reverb graph.
@@ -161,6 +177,16 @@ class MpvPlayer private constructor(
         /** Whether the convolution reverb can be built at all on this libmpv. */
         private val reverbFiltersSupported: Boolean
             get() = !reverbFiltersUnavailable
+
+        /**
+         * Whether this libmpv can run the `flanger` filter behind chorus and flanger; null until tried.
+         *
+         * A fact about the library, like [reverbFiltersUnavailable], and one a handle without audio cannot
+         * answer: mpv accepts any filter there and only fails when the track starts, taking the whole song
+         * with it. So the first try waits for a handle whose audio is up, see [modulationWaiting].
+         */
+        @Volatile
+        private var flangerWorks: Boolean? = null
 
         /** ISO octave centres for a ten-band equalizer, the spacing AutoEq profiles assume. */
         val EQ_BANDS_HZ = listOf(31, 62, 125, 250, 500, 1_000, 2_000, 4_000, 8_000, 16_000)
@@ -519,10 +545,13 @@ class MpvPlayer private constructor(
                 applyVolume()
             }
 
+            MpvEventId.SEEK -> listener?.seeking(this)
+
             MpvEventId.PLAYBACK_RESTART -> {
                 // Also fires after every seek, so it can't stand in for vlcj's playing() on its
                 // own — it only marks "output has (re)started"; the pause flag decides the rest.
                 playbackRestarted = true
+                listener?.restarted(this)
                 maybeEmitPlayState()
             }
 
@@ -600,14 +629,29 @@ class MpvPlayer private constructor(
     fun loadFile(
         url: String,
         startPaused: Boolean,
+        startMs: Long = 0L,
     ) {
         if (isReleased) return
+        playedSinceLoad = !startPaused
         setPropertyString("pause", if (startPaused) "yes" else "no")
-        command("loadfile", url, "replace")
+        // `start` is read by the next loadfile, so it rides on the handle like the options in [create]:
+        // `time-pos` cannot be set yet, since nothing is loaded. AutoMix starts a track past its intro.
+        if (startMs > 0) setPropertyString("start", (startMs / 1000.0).toString())
+        // Every file mpv opens follows the app's network settings, the canvas included. A URL the
+        // adapter already wrapped points at 127.0.0.1, which wrap leaves alone.
+        command("loadfile", StreamRelay.wrap(url), "replace")
     }
 
     fun play() {
         if (isReleased) return
+        if (!playedSinceLoad) {
+            playedSinceLoad = true
+            // A handle loaded paused (a precache, a crossfade's incoming track) filled its output
+            // before anyone knew when it would be heard, and dry, since 8D waits for a restart.
+            // Join the live orbit now and fade in from that dry audio. A plain resume skips this:
+            // its graph and the orbit both stood still during the pause.
+            eightDOrbit?.let { setEightD(it, fadeIn = true) }
+        }
         setPropertyString("pause", "no")
     }
 
@@ -748,6 +792,20 @@ class MpvPlayer private constructor(
     }
 
     /**
+     * Stop or resume decoding this handle's video while no window can show it. `vid=no` drops the
+     * video track outright — no decoding, no software render — while the audio plays on, and `auto`
+     * selects it again. Simply not rendering frames would not work: vo_libmpv waits up to 200 ms
+     * for each frame to be rendered (`flip_page`), which stalls video playback instead of idling it.
+     *
+     * Only for handles that also carry audio. A video-only handle (a canvas) left with no track
+     * would have nothing to play and end the file — pause those instead.
+     */
+    fun setVideoSuspended(suspended: Boolean) {
+        if (isReleased || videoFrames == null) return
+        setPropertyString("vid", if (suspended) "no" else "auto")
+    }
+
+    /**
      * Send this handle's audio to the mpv device [name] — `"auto"` for the system default. mpv
      * reopens its audio output on the spot, so this can change mid-track.
      */
@@ -842,7 +900,7 @@ class MpvPlayer private constructor(
     private var eqEntry: String? = null
 
     /**
-     * The echo and reverb entries currently installed, in chain order.
+     * The audio effects' entries currently installed, in chain order.
      *
      * A third tier of its own rather than part of either neighbour: the effects outlive a
      * crossfade (which clears only its own entries at the end of every transition) and change
@@ -852,23 +910,144 @@ class MpvPlayer private constructor(
     @Volatile
     private var fxEntries: List<String> = emptyList()
 
+    /** Mono and balance. Part of the effects, but apart from [fxEntries]: it belongs behind 8D. */
+    @Volatile
+    private var outputMixEntry: String? = null
+
+    /**
+     * True while a chorus or flanger that was asked for is left out, because no handle has shown yet that
+     * this libmpv has the filter and this one has no audio to show it with. The owner asks again on the
+     * first PLAYBACK_RESTART, the moment 8D installs itself.
+     */
+    @Volatile
+    var modulationWaiting = false
+        private set
+
     /** Crossfade entries currently installed, so an equalizer change can rewrite around them. */
     @Volatile
     private var crossfadeEntries: List<String> = emptyList()
 
+    private var eightDOrbit: EightDOrbit? = null
+    private var eightDFadeOutEffect: EightDEffect? = null
+    private var eightDFadeIn = false
+    private var eightDInstalled = false
+    private var eightDInstalledAtNanos = 0L
+    private var eightDRejected = false
+    private var playedSinceLoad = false
+
     /**
-     * Write `af` from all three tiers at once.
+     * Called on every PLAYBACK_RESTART and every SEEK.
+     *
+     * The first restart is where 8D is installed: the initial load stays dry until audio is
+     * ready, so a missing optional filter cannot fail it.
+     *
+     * After that, mpv frees and rebuilds each lavfi graph on every reset (f_lavfi.c `lavfi_reset`
+     * → `free_graph`), so after a seek or a `loop-file` wrap aeval's sample counter `n` starts
+     * again at 0 and the graph would replay the phase it was installed with. SEEK arrives right
+     * after that reset (playloop.c `mp_seek`), before the audio refills, so the live phase is
+     * written then. [seekTo] already wrote it for the seeks this app asks for.
+     *
+     * @return false only when 8D has been refused here.
+     */
+    fun syncEightD(): Boolean {
+        val orbit = eightDOrbit
+        if (eightDRejected || orbit == null || eightDFadeOutEffect != null) return !eightDRejected
+        // Rewriting `af` while audio plays can itself issue a refresh seek (audio.c
+        // reinit_audio_filters, when ≥0.2 s of buffered audio is dropped), whose SEEK and restart
+        // land here again; the graph written moments ago is already on the live phase.
+        if (eightDInstalled && System.nanoTime() - eightDInstalledAtNanos < SYNC_GUARD_NANOS) return true
+        return setEightD(orbit)
+    }
+
+    /**
+     * @param fadeIn fade in from dry even if a graph is installed: the audio heard just before is dry.
+     * @return false only when 8D has been refused here.
+     */
+    fun setEightD(
+        orbit: EightDOrbit?,
+        fadeOutEffect: EightDEffect? = null,
+        fadeIn: Boolean = false,
+    ): Boolean {
+        if (isReleased) return true
+        if (eightDRejected) return orbit == null
+        if (orbit == null && eightDOrbit == null) return true
+        eightDFadeIn = orbit != null && fadeOutEffect == null && (fadeIn || !eightDInstalled)
+        eightDOrbit = orbit
+        eightDFadeOutEffect = fadeOutEffect
+        // Before PLAYBACK_RESTART an af option can be accepted without constructing its graph.
+        // Installing there could turn a missing optional filter into a first-track load failure.
+        if (orbit != null && !playbackRestarted) return true
+        applyAudioFilters()
+        return !eightDRejected
+    }
+
+    /** The 8D tier: a speed filter so 8D sits after the speed change, then the rotation itself. */
+    private fun eightDEntries(): List<String> {
+        if (!playbackRestarted) return emptyList()
+        val orbit = eightDOrbit?.snapshot()
+        val effect = eightDFadeOutEffect ?: orbit?.effect ?: return emptyList()
+        return buildList {
+            // mpv's default speed filter is POST-user-filters. Move that same native
+            // scaletempo2 before 8D so seconds/turn is independent of playback speed.
+            // Existing rubberband already consumes SET_SPEED during AutoMix/pitch, so
+            // leave that owner untouched when present (mpv f_output_chain.c:484-502).
+            if (crossfadeEntries.none { it.startsWith("@$PITCH_LABEL:") }) {
+                add("@$EIGHT_D_TEMPO_LABEL:scaletempo2")
+            }
+            val mode = when {
+                eightDFadeOutEffect != null -> EightDTransition.FADE_OUT
+                eightDFadeIn -> EightDTransition.FADE_IN
+                else -> EightDTransition.ACTIVE
+            }
+            add("@$EIGHT_D_LABEL:lavfi=[${eightDGraph(effect, orbit?.phaseRadians ?: 0.0, mode)}]")
+        }
+    }
+
+    /**
+     * Write `af` from all the tiers at once.
      *
      * Order is the design. The equalizer goes first so everything after it works on the curve the
      * user chose. The effects sit next, so echo and reverb act on the equalised signal rather than
-     * on one that is about to be re-shaped behind them. The crossfade sweep goes last so it also
-     * sweeps the effects' tails — a reverb that kept ringing at full brightness through a
-     * transition would be the one thing in the mix that refuses to fade.
+     * on one that is about to be re-shaped behind them. The crossfade sweep comes after them so it
+     * also sweeps the effects' tails — a reverb that kept ringing at full brightness through a
+     * transition would be the one thing in the mix that refuses to fade. 8D comes after the speed
+     * change, and mono and balance last of all: they decide what each ear gets, 8D included. Without 8D
+     * mpv's own speed filter follows this whole list; a fixed gain per channel sounds the same on either side.
      */
     private fun applyAudioFilters(): Boolean {
-        val entries = listOfNotNull(eqEntry) + fxEntries + crossfadeEntries
-        return setPropertyString("af", entries.joinToString(","))
+        val others = listOfNotNull(eqEntry) + fxEntries + crossfadeEntries
+        val last = listOfNotNull(outputMixEntry)
+        val eightD = eightDEntries()
+        if (writeAf((others + eightD + last).joinToString(","))) {
+            eightDInstalled = eightD.isNotEmpty()
+            if (eightDInstalled) eightDInstalledAtNanos = System.nanoTime()
+            eightDFadeIn = false
+            return true
+        }
+        // Every writer comes through here, and the af property also owns EQ/reverb/crossfade: a
+        // refused 8D entry must not take them down. Blame 8D only if the chain works without it.
+        if (eightD.isEmpty() || !writeAf((others + last).joinToString(","))) return false
+        eightDOrbit = null
+        eightDFadeOutEffect = null
+        eightDFadeIn = false
+        eightDInstalled = false
+        eightDRejected = true
+        Logger.w(TAG, "8D unavailable: the audio engine rejected its aeval/tempo filter; other effects retained")
+        return true
     }
+
+    /**
+     * Replace the whole `af` chain, and say truthfully whether mpv built it.
+     *
+     * Setting the `af` PROPERTY returns success even when a filter cannot be created: the option
+     * change goes through `mp_option_change_callback`, which ignores `set_filters`' result, so mpv
+     * logs "Audio filter initialized failed!" and keeps the old live chain while the caller hears
+     * "success". Measured on the bundled Linux libmpv (no `aeval`): property → rc 0, `af set` →
+     * rc -12 with the previous chain restored. The `af` COMMAND goes through `edit_filters`, which
+     * returns that result, so a refused entry is reported instead of silently stalling every later
+     * write (EQ, effects, the crossfade sweep).
+     */
+    private fun writeAf(chain: String): Boolean = command("af", "set", chain)
 
     /**
      * Install a ten-band equalizer, or remove it when every band and the preamp are at zero.
@@ -900,24 +1079,21 @@ class MpvPlayer private constructor(
     }
 
     /**
-     * Install the echo and reverb tier, or remove it when [effects] carries neither.
+     * Install the effects, or remove the ones [effects] does not carry.
      *
-     * Both entries are built from the same numbers Android's processors read, so a setting sounds
-     * the same on either backend — see `MpvEffectGraphs` for the graphs themselves.
+     * Every entry is built from the same numbers Android's and iOS's processors read, so a setting sounds
+     * the same on each backend — see `MpvEffectGraphs` for the graphs themselves.
      *
-     * The tiered fallback mirrors [installCrossfadeChain]'s treatment of the optional `rubberband`
-     * build: `af` is ONE property, so a filter this libmpv does not have does not fail on its own —
-     * mpv rejects the entire string and the equalizer disappears with it. The Linux bundle really
-     * is built without `afir`/`amovie`/`asplit`/`amix`, so this is the expected path there, not a
-     * theoretical one. Anything that cannot be installed is dropped and the rest is re-applied.
+     * `af` is ONE property, so a filter this libmpv does not have does not fail on its own: mpv rejects
+     * the entire string and the equalizer disappears with it. Two effects need filters a build may lack,
+     * the modulation `flanger` and the reverb `afir`/`amovie`/`asplit`/`amix`, so a refused chain is tried
+     * again without the one, the other, and both. Every other filter here is in every build this app ships.
      *
      * @param reverbIrPath the impulse response WAV, which `amovie` opens while mpv is still
      *   PARSING the graph — a missing file therefore fails the whole chain rather than just the
      *   reverb, which is why a null path means "no reverb entry" instead of "try it and see".
-     * @return true only when everything [effects] asked for is now in the chain. An entry that had
-     *   to be dropped — an echo outside aecho's ranges, a reverb with no impulse response or no
-     *   filters to build it — reports false even though the write itself succeeded, because the
-     *   caller's real question is whether the effect it just enabled is actually running.
+     * @return whether the reverb is in the chain now, which decides whether [setReverbMix] has anything
+     *   to talk to.
      */
     fun setAudioEffects(
         effects: AudioEffects,
@@ -930,7 +1106,6 @@ class MpvPlayer private constructor(
         if (delay != null && echoGraph == null) {
             Logger.w(TAG, "Echo settings fall outside aecho's accepted ranges; leaving the echo out of the chain")
         }
-        val echoEntry = echoGraph?.let { "@$FX_ECHO_LABEL:lavfi=[$it]" }
 
         val reverb = effects.reverb
         val reverbEntry =
@@ -943,33 +1118,69 @@ class MpvPlayer private constructor(
                     Logger.w(TAG, "Reverb requested with no impulse response file; leaving the reverb out of the chain")
                     null
                 }
-                else -> "@$FX_REVERB_LABEL:lavfi=[${convolutionReverbGraph(reverbIrPath, reverb.mix)}]"
+                else -> effectEntry(FX_REVERB_LABEL, convolutionReverbGraph(reverbIrPath, reverb.mix))
             }
 
-        // Asked for but not expressible. Tracked rather than inferred from the entry list, since
-        // "no echo entry" means one thing when the user wants an echo and another when they do not.
-        val dropped = (delay != null && echoEntry == null) || (reverb != null && reverbEntry == null)
+        // A video without sound starts too, and mpv accepts any filter on it: only a handle with an audio
+        // output up gives a real answer.
+        val flangerReady = flangerWorks ?: (playbackRestarted && currentAudioOutputDriver() != null)
+        modulationWaiting = effects.modulation != null && flangerWorks == null && !flangerReady
+        val modulationEntry =
+            effects.modulation?.takeIf { flangerReady }?.let { effectEntry(FX_MODULATION_LABEL, flangerGraph(it.flanger)) }
 
-        if (applyFxEntries(listOfNotNull(echoEntry, reverbEntry))) return !dropped
+        outputMixEntry = effects.output?.takeUnless { it.isNeutral }?.let { effectEntry(OUTPUT_MIX_LABEL, outputMixGraph(it)) }
 
-        if (reverbEntry != null && applyFxEntries(listOfNotNull(echoEntry))) {
+        fun install(
+            withModulation: Boolean,
+            withReverb: Boolean,
+        ): Boolean {
+            fxEntries =
+                listOfNotNull(
+                    modulationEntry.takeIf { withModulation },
+                    effects.distortion?.let { effectEntry(FX_DISTORTION_LABEL, distortionGraph(it)) },
+                    echoGraph?.let { effectEntry(FX_ECHO_LABEL, it) },
+                    reverbEntry.takeIf { withReverb },
+                    effects.crossfeed?.let { effectEntry(FX_CROSSFEED_LABEL, crossfeedGraph(it)) },
+                    effects.night?.let { effectEntry(FX_NIGHT_LABEL, nightGraph(it)) },
+                )
+            return applyAudioFilters()
+        }
+
+        if (install(withModulation = true, withReverb = true)) {
+            if (modulationEntry != null) flangerWorks = true
+            return reverbEntry != null
+        }
+        if (modulationEntry != null && install(withModulation = false, withReverb = true)) {
+            flangerWorks = false
+            Logger.w(TAG, "chorus and flanger unavailable: this libmpv build lacks the flanger filter")
+            return reverbEntry != null
+        }
+        if (reverbEntry != null && install(withModulation = true, withReverb = false)) {
+            if (modulationEntry != null) flangerWorks = true
             reverbFiltersUnavailable = true
             Logger.w(TAG, "reverb unavailable: this libmpv build lacks afir/amovie/asplit/amix")
             return false
         }
-        // aecho ships with every FFmpeg, so reaching here means something else is wrong with the
-        // chain. Blank the tier anyway: leaving a rejected entry behind would keep every later
-        // equalizer write failing along with it.
-        Logger.w(TAG, "mpv rejected the audio effect chain; continuing with neither echo nor reverb")
-        applyFxEntries(emptyList())
+        if (modulationEntry != null && reverbEntry != null && install(withModulation = false, withReverb = false)) {
+            flangerWorks = false
+            Logger.w(TAG, "chorus, flanger and reverb unavailable: mpv refused the chain with either of them")
+            return false
+        }
+        // Something else is wrong with the chain. Blank both tiers and write what is left at once: mpv
+        // keeps the OLD chain after a refused write, and a refused entry left behind would keep every
+        // later equalizer write failing along with it.
+        Logger.w(TAG, "mpv rejected the audio effect chain; continuing without the effects")
+        fxEntries = emptyList()
+        outputMixEntry = null
+        applyAudioFilters()
         return false
     }
 
-    /** Swap in a new effects tier and rewrite `af` around the other two. */
-    private fun applyFxEntries(entries: List<String>): Boolean {
-        fxEntries = entries
-        return applyAudioFilters()
-    }
+    /** Wrapped in [ ] because a graph contains `,` and `=`, which mpv's own filter-list parser would consume. */
+    private fun effectEntry(
+        label: String,
+        graph: String,
+    ): String = "@$label:lavfi=[$graph]"
 
     /**
      * Retune the live wet/dry balance to [mix] without rebuilding the chain.
@@ -1082,6 +1293,9 @@ class MpvPlayer private constructor(
     /** @param timeMs milliseconds, matching `VlcPlayer.seekTo`. mpv's `time-pos` is seconds. */
     fun seekTo(timeMs: Long) {
         if (isReleased) return
+        // The seek's reset rebuilds the 8D graph from its string with n = 0 (see [syncEightD]).
+        // Writing the live phase first makes that rebuild start on it, before any audio refills.
+        if (eightDInstalled && eightDOrbit != null && eightDFadeOutEffect == null) applyAudioFilters()
         setPropertyDouble("time-pos", timeMs / 1000.0)
     }
 

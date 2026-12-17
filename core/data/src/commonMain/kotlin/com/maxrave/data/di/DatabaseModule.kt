@@ -6,8 +6,16 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import com.maxrave.data.dataStore.DataStoreManagerImpl
 import com.maxrave.data.dataStore.createDataStoreInstance
+import com.maxrave.data.dataStore.createLocalDataStore
 import com.maxrave.data.db.Converters
 import com.maxrave.data.db.MusicDatabase
+import com.maxrave.data.db.SyncDao
+import com.maxrave.data.librarysync.SyncChangeRecorder
+import com.maxrave.data.librarysync.SyncPrefs
+import com.maxrave.data.librarysync.createLibrarySyncDataStore
+import com.maxrave.data.radio.AiArtistFilter
+import com.maxrave.data.audioanalysis.AudioAnalysisContributor
+import com.maxrave.data.genre.SongGenreFetcher
 import com.maxrave.data.db.datasource.AnalyticsDatasource
 import com.maxrave.data.db.datasource.LocalDataSource
 import com.maxrave.data.db.getDatabaseBuilder
@@ -41,13 +49,24 @@ val databaseModule =
         single(createdAtStart = true) {
             get<MusicDatabase>().getDatabaseDao()
         }
+        // Library sync (#2663): its own small preferences file, its DAO, and the recorder every
+        // write to a synced item goes through.
+        single(createdAtStart = true) {
+            get<MusicDatabase>().getSyncDao()
+        }
+        single(createdAtStart = true) {
+            SyncPrefs(createLibrarySyncDataStore())
+        }
+        single(createdAtStart = true) {
+            SyncChangeRecorder(get<SyncDao>(), get<SyncPrefs>())
+        }
         // LocalDataSource
         single(createdAtStart = true) {
-            LocalDataSource(get<DatabaseDao>(), get<MusicDatabase>())
+            LocalDataSource(get<DatabaseDao>(), get<MusicDatabase>(), get<SyncChangeRecorder>())
         }
         // AnalyticsDatasource
         single(createdAtStart = true) {
-            AnalyticsDatasource(get<DatabaseDao>())
+            AnalyticsDatasource(get<DatabaseDao>(), get<SyncChangeRecorder>())
         }
         // Datastore
         single(createdAtStart = true) {
@@ -61,6 +80,26 @@ val databaseModule =
         // Move YouTube from Singleton to Koin DI
         single(createdAtStart = true) {
             YouTube()
+        }
+
+        // AiSList, cached in its own file outside the settings backup (see AiArtistFilter).
+        single(createdAtStart = true) {
+            AiArtistFilter(get<YouTube>(), get<DataStoreManager>(), createLocalDataStore("ai_artist_list"))
+        }
+
+        // The one place genres are looked up and stored (song.genres, database 34).
+        single {
+            SongGenreFetcher(get<LocalDataSource>(), get<YouTube>(), get<DataStoreManager>())
+        }
+
+        // Shares a listened song's loudness, length, BPM, key and genres with the lyrics server.
+        single {
+            AudioAnalysisContributor(
+                get<LocalDataSource>(),
+                get<SongGenreFetcher>(),
+                get<SimpMusicLyricsClient>(),
+                get<DataStoreManager>(),
+            )
         }
 
         single(createdAtStart = true) {

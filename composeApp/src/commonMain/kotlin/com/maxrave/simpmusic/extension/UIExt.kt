@@ -10,8 +10,18 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.MarqueeAnimationMode
+import androidx.compose.foundation.MarqueeDefaults
+import androidx.compose.foundation.MarqueeSpacing
 import androidx.compose.foundation.background
+import androidx.compose.foundation.basicMarquee
+import androidx.compose.foundation.gestures.FlingBehavior
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.ScrollableDefaults
+import androidx.compose.foundation.gestures.ScrollableState
 import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -71,8 +81,10 @@ import androidx.compose.ui.unit.dp
 import com.kmpalette.palette.graphics.Palette
 import com.maxrave.domain.data.model.ui.ScreenSizeInfo
 import com.maxrave.logger.Logger
+import com.maxrave.simpmusic.Platform
 import com.maxrave.simpmusic.getPlatform
 import com.maxrave.simpmusic.ui.theme.LocalAppColors
+import com.maxrave.simpmusic.ui.theme.LocalTitleMarquee
 import dev.chrisbanes.haze.blur.HazeBlurStyle
 import dev.chrisbanes.haze.blur.HazeColorEffect
 import dev.chrisbanes.haze.blur.materials.HazeMaterials
@@ -80,7 +92,6 @@ import kotlinx.coroutines.runBlocking
 import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.getString
 import kotlin.math.PI
-import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -146,6 +157,28 @@ fun LazyListState.visibilityPercent(info: LazyListItemInfo): Float {
 }
 
 fun Modifier.greyScale() = this.then(GreyScaleModifier())
+
+/**
+ * [basicMarquee] that obeys the "Scroll long text" setting ([LocalTitleMarquee]): with it off the
+ * text stays put and is cut at its edge (#196). Same parameters and defaults as [basicMarquee], so
+ * every call site swaps the name and nothing else. `composed` so it works wherever a Modifier is
+ * built, composable scope or not.
+ */
+fun Modifier.titleMarquee(
+    iterations: Int = MarqueeDefaults.Iterations,
+    animationMode: MarqueeAnimationMode = MarqueeAnimationMode.Immediately,
+    repeatDelayMillis: Int = MarqueeDefaults.RepeatDelayMillis,
+    initialDelayMillis: Int = if (animationMode == MarqueeAnimationMode.Immediately) repeatDelayMillis else 0,
+    spacing: MarqueeSpacing = MarqueeDefaults.Spacing,
+    velocity: Dp = MarqueeDefaults.Velocity,
+): Modifier =
+    composed {
+        if (LocalTitleMarquee.current) {
+            Modifier.basicMarquee(iterations, animationMode, repeatDelayMillis, initialDelayMillis, spacing, velocity)
+        } else {
+            Modifier
+        }
+    }
 
 /**
  * [colors] as gradient stops eased with smoothstep, the way [smoothScrimBrush] eases a scrim. Handed
@@ -851,6 +884,27 @@ fun LeftToRight(content: @Composable () -> Unit) {
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr, content = content)
 }
 
+/**
+ * Lets a mouse drag a horizontal list, on Desktop only. `scrollable` turns every mouse drag down (its
+ * CanDragCalculation is internal and has no switch), so the drag reaches [state] through this instead. A
+ * touchscreen laptop is unchanged: the list's own `scrollable` sits inside this modifier, takes a finger
+ * drag first and consumes it, and a consumed drag also cancels the click on the card under the pointer.
+ * On release the list flings with [flingBehavior], so a list that snaps to its cards settles on one.
+ */
+@Composable
+fun Modifier.mouseDragScroll(
+    state: ScrollableState,
+    flingBehavior: FlingBehavior = ScrollableDefaults.flingBehavior(),
+): Modifier {
+    if (getPlatform() != Platform.Desktop) return this
+    return draggable(
+        state = rememberDraggableState { state.dispatchRawDelta(-it) },
+        orientation = Orientation.Horizontal,
+        reverseDirection = LocalLayoutDirection.current == LayoutDirection.Rtl,
+        onDragStopped = { velocity -> state.scroll { with(flingBehavior) { performFling(-velocity) } } },
+    )
+}
+
 fun ImageBitmap.toResizedBitmap(
     width: Int,
     height: Int,
@@ -869,29 +923,3 @@ fun getStringBlocking(res: StringResource): String =
     runBlocking {
         getString(res)
     }
-
-/** Converts HSV (hue 0-360, saturation 0-1, value 0-1) to Compose Color. */
-fun hsvToColor(
-    hue: Float,
-    saturation: Float,
-    value: Float,
-): Color {
-    val c = value * saturation
-    val x = c * (1 - abs((hue / 60f) % 2f - 1f))
-    val m = value - c
-    val (r, g, b) =
-        when {
-            hue < 60f -> Triple(c, x, 0f)
-            hue < 120f -> Triple(x, c, 0f)
-            hue < 180f -> Triple(0f, c, x)
-            hue < 240f -> Triple(0f, x, c)
-            hue < 300f -> Triple(x, 0f, c)
-            else -> Triple(c, 0f, x)
-        }
-    return Color(
-        red = (r + m).coerceIn(0f, 1f),
-        green = (g + m).coerceIn(0f, 1f),
-        blue = (b + m).coerceIn(0f, 1f),
-        alpha = 1f,
-    )
-}

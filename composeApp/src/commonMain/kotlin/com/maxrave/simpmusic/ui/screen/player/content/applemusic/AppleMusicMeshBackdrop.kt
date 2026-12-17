@@ -10,23 +10,36 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Canvas
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Paint
+import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import com.maxrave.simpmusic.expect.ui.imageBitmapOf
 import com.maxrave.simpmusic.expect.ui.toReadableBitmap
 import com.maxrave.simpmusic.extension.smoothScrimBrush
+import com.maxrave.simpmusic.ui.component.blurred
+import com.maxrave.simpmusic.ui.component.drawStretched
+import com.maxrave.simpmusic.ui.component.softSigmaOf
+import com.maxrave.simpmusic.ui.component.softSizeOf
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -48,18 +61,20 @@ import kotlin.random.Random
  *    alone reads as a reflection on a cover with a face or a logo in it; the shift breaks that
  *    without putting any two colours side by side that were not neighbours in the artwork;
  *  - the grid is resampled to MESH_TEX with smoothstep, which is what makes it smooth. The blur only
- *    takes the last of the edge off.
+ *    takes the last of the edge off, once for each mesh and not on every frame (see BlurredPicture).
  * Proportions survive on purpose: a cover that is mostly black leaves a mostly black page.
  */
 
 /**
- * A mesh read off one artwork: a small texture, stretched by the sampler when it is drawn, and how
- * bright the artwork's top band is (0..1), which sets the wash under the status bar.
+ * A mesh read off one artwork: a small texture, stretched by the sampler when it is drawn, how
+ * bright the artwork's top band is (0..1), which sets the wash under the status bar, and that top band
+ * as one row left where it stands ([topEdge]), for holding above the artwork's top edge.
  */
 @Immutable
 internal class AppleMusicMesh(
     val image: ImageBitmap,
     val topLuminance: Float,
+    val topEdge: ImageBitmap,
 )
 
 /**
@@ -86,12 +101,17 @@ internal fun rememberAppleMusicMesh(
  * [mesh] hung from [seam], the Y where the artwork's bottom edge sits: above it the mesh's first row
  * is held (that stretch is behind the artwork, which dissolves into it), below it the mesh fills the
  * rest of the page. A new mesh crossfades in over [MESH_FADE_MS].
+ *
+ * A non-zero [topHold] mirrors that at the top: down to it, the artwork's own top band is held
+ * instead, for an artwork whose top edge dissolves into it. It hands over to the bottom row somewhere
+ * the artwork is fully opaque, so the change never shows.
  */
 @Composable
 internal fun AppleMusicMeshBackdrop(
     mesh: AppleMusicMesh?,
     seam: Dp,
     modifier: Modifier = Modifier,
+    topHold: Dp = 0.dp,
 ) {
     // Two meshes rather than one animated colour: what crossfades here is a pair of pictures, and
     // the outgoing one has to stay drawable until the fade has finished with it.
@@ -99,8 +119,27 @@ internal fun AppleMusicMeshBackdrop(
     var incoming by remember { mutableStateOf<AppleMusicMesh?>(null) }
     val fade = remember { Animatable(0f) }
 
+    var page by remember { mutableStateOf(IntSize.Zero) }
+    // The blurred page of each mesh in use. One that is missing is drawn as it is, under a live blur.
+    val softPages = remember { mutableStateMapOf<AppleMusicMesh, ImageBitmap>() }
+    val geometry = with(LocalDensity.current) { MeshGeometry(page, seam.toPx(), topHold.toPx(), MESH_BLUR.toPx()) }
+    val latestGeometry by rememberUpdatedState(geometry)
+
+    suspend fun soften(target: AppleMusicMesh) {
+        do {
+            val wanted = latestGeometry
+            if (wanted.page.width < 1 || wanted.page.height < 1) return
+            val soft = withContext(Dispatchers.Default) { runCatching { target.softPage(wanted) }.getOrNull() }
+            if (soft != null) softPages[target] = soft else softPages.remove(target)
+        } while (wanted != latestGeometry)
+    }
+    LaunchedEffect(geometry) {
+        listOfNotNull(shown, incoming).forEach { soften(it) }
+    }
+
     LaunchedEffect(mesh) {
         val next = mesh ?: return@LaunchedEffect
+        if (next !in softPages) soften(next)
         // A change mid-fade: what was fading in has been on screen a while, so it is what the new
         // one fades FROM. Restarting from the mesh before it would never let a quick skip settle.
         incoming?.let { shown = it }
@@ -116,44 +155,87 @@ internal fun AppleMusicMeshBackdrop(
         fade.animateTo(1f, tween(MESH_FADE_MS, easing = FastOutSlowInEasing))
         shown = next
         incoming = null
+        (softPages.keys - next).forEach { softPages.remove(it) }
     }
 
+    val softened = listOfNotNull(shown, incoming).all { it in softPages }
     Canvas(
         modifier =
             modifier
                 .fillMaxSize()
+                .onSizeChanged { page = it }
                 // Outside the blur, so it is an opaque floor the blur cannot thin out — the page is a
                 // sheet over the rest of the app and every pixel of it has to be opaque.
                 .background(MeshFallback)
                 // The default edge treatment clamps; Unbounded would fade alpha in from every edge and
                 // let the page underneath show through down the sides.
-                .blur(MESH_BLUR),
+                .then(if (softened) Modifier else Modifier.blur(MESH_BLUR)),
     ) {
-        val seamY = seam.toPx().coerceIn(0f, size.height)
-        shown?.let { drawMesh(it, seamY, alpha = 1f) }
+        fun draw(
+            which: AppleMusicMesh,
+            alpha: Float,
+        ) {
+            val soft = softPages[which].takeIf { softened }
+            if (soft != null) drawStretched(soft, alpha) else drawMesh(which, seam.toPx(), topHold.toPx(), alpha)
+        }
+        shown?.let { draw(it, alpha = 1f) }
         // Read here, not in composition: an Animatable read in a draw lambda only redraws.
-        incoming?.let { drawMesh(it, seamY, alpha = fade.value) }
+        incoming?.let { draw(it, alpha = fade.value) }
         // Just enough to keep white text readable over a bright sleeve. The colours are the sleeve's
         // own, so a sleeve that ends dark should leave a dark page, not a greyed one.
         drawRect(brush = smoothScrimBrush(from = Color.Black.copy(alpha = 0.06f), to = Color.Black.copy(alpha = 0.30f)))
     }
 }
 
+/** What a mesh's page is laid out by, in pixels. */
+private data class MeshGeometry(
+    val page: IntSize,
+    val seamY: Float,
+    val topHoldY: Float,
+    val blur: Float,
+)
+
+/** This mesh laid out on the page at a fraction of its size and blurred there. */
+private fun AppleMusicMesh.softPage(geometry: MeshGeometry): ImageBitmap {
+    val soft = softSizeOf(geometry.page)
+    val scale = soft.height.toFloat() / geometry.page.height
+    val laidOut = ImageBitmap(soft.width, soft.height)
+    CanvasDrawScope().draw(Density(1f), LayoutDirection.Ltr, Canvas(laidOut), Size(soft.width.toFloat(), soft.height.toFloat())) {
+        drawMesh(this@softPage, geometry.seamY * scale, geometry.topHoldY * scale, alpha = 1f)
+    }
+    val pixels = IntArray(soft.width * soft.height)
+    laidOut.readPixels(pixels)
+    return imageBitmapOf(pixels.blurred(soft.width, soft.height, softSigmaOf(geometry.blur, geometry.page), blackEdges = false), soft.width, soft.height)
+}
+
 private fun DrawScope.drawMesh(
     mesh: AppleMusicMesh,
     seamY: Float,
+    topHoldY: Float,
     alpha: Float,
 ) {
     if (alpha <= 0.001f) return
     val width = size.width.roundToInt()
-    val seam = seamY.roundToInt()
-    if (seam > 0) {
+    val seam = seamY.coerceIn(0f, size.height).roundToInt()
+    val topHold = topHoldY.roundToInt().coerceIn(0, seam)
+    if (topHold > 0) {
+        drawImage(
+            image = mesh.topEdge,
+            srcOffset = IntOffset.Zero,
+            srcSize = IntSize(MESH_TEX, 1),
+            dstOffset = IntOffset.Zero,
+            dstSize = IntSize(width, topHold),
+            alpha = alpha,
+            filterQuality = FilterQuality.Low,
+        )
+    }
+    if (seam > topHold) {
         drawImage(
             image = mesh.image,
             srcOffset = IntOffset.Zero,
             srcSize = IntSize(MESH_TEX, 1),
-            dstOffset = IntOffset.Zero,
-            dstSize = IntSize(width, seam),
+            dstOffset = IntOffset(0, topHold),
+            dstSize = IntSize(width, seam - topHold),
             alpha = alpha,
             filterQuality = FilterQuality.Low,
         )
@@ -211,6 +293,9 @@ private fun meshOf(
     val topLuminance =
         (topRow.sumOf { 0.2126 * red[it] + 0.7152 * green[it] + 0.0722 * blue[it] } / topPixels / 255.0).toFloat().coerceIn(0f, 1f)
     val texels = grid.rotatedBelowSeam(cols, rows, seed).resampled(cols, rows, MESH_TEX)
+    // The top band before any shifting: held above the artwork's top edge, it has to meet the picture
+    // colour for colour, and every row but row 0 is carried sideways below.
+    val topTexels = grid.copyOfRange((rows - 1) * cols, rows * cols).resampled(cols, 1, MESH_TEX).copyOfRange(0, MESH_TEX)
 
     val image = ImageBitmap(MESH_TEX, MESH_TEX)
     val canvas = Canvas(image)
@@ -221,7 +306,13 @@ private fun meshOf(
             canvas.drawRect(x.toFloat(), y.toFloat(), x + 1f, y + 1f, paint)
         }
     }
-    return AppleMusicMesh(image, topLuminance)
+    val topEdge = ImageBitmap(MESH_TEX, 1)
+    val topCanvas = Canvas(topEdge)
+    for (x in 0 until MESH_TEX) {
+        paint.color = Color(topTexels[x])
+        topCanvas.drawRect(x.toFloat(), 0f, x + 1f, 1f, paint)
+    }
+    return AppleMusicMesh(image, topLuminance, topEdge)
 }
 
 // Every row but the seam row, carried sideways by one seeded amount and mirrored half the time.

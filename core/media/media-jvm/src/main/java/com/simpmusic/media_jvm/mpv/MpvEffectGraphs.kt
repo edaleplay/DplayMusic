@@ -1,8 +1,65 @@
 package com.simpmusic.media_jvm.mpv
 
+import com.maxrave.domain.data.player.Crossfeed
+import com.maxrave.domain.data.player.CrossfeedLevel
 import com.maxrave.domain.data.player.DelayTaps
+import com.maxrave.domain.data.player.Distortion
+import com.maxrave.domain.data.player.EightDEffect
+import com.maxrave.domain.data.player.EightDHead
+import com.maxrave.domain.data.player.EightDOrbit
+import com.maxrave.domain.data.player.FlangerSettings
+import com.maxrave.domain.data.player.NightLevel
+import com.maxrave.domain.data.player.OutputMix
 
-// The `lavfi` graph bodies behind the two audio effects, deliberately kept out of MpvPlayer.
+internal enum class EightDTransition { ACTIVE, FADE_IN, FADE_OUT }
+
+/**
+ * The [EightDHead] head shadow as one aeval expression, the arithmetic of EightDHeadShadow:
+ * the source at azimuth `phase + ω·n/s`, each ear's angle of incidence (left ear on channel 0,
+ * right on 1), equation (5)'s α for this ear and the other (at π − θ), the shadow divided by the
+ * brighter ear's, then the bilinear one-pole-one-zero filter over this ear's own channel, so the
+ * song keeps its stereo and the brighter ear is untouched. aeval keeps a
+ * separate variable set per channel that survives from sample to sample (measured with
+ * ffmpeg 8.0.1: a counter in st(9) reached n on both channels, not 2n), which is what holds each
+ * ear's filter state in ld(6)/ld(7). It keeps no sample history, so Android's interaural delay
+ * has no Desktop equivalent here.
+ */
+internal fun eightDGraph(
+    effect: EightDEffect,
+    phaseRadians: Double,
+    transition: EightDTransition = EightDTransition.ACTIVE,
+): String {
+    val phase = if (phaseRadians.isFinite()) EightDOrbit.wrapPhase(phaseRadians) else 0.0
+    val seconds = EightDEffect.TRANSITION_MS / 1000.0
+    val wet = when (transition) {
+        EightDTransition.ACTIVE -> "1"
+        EightDTransition.FADE_IN -> "min(n/(s*$seconds),1)"
+        EightDTransition.FADE_OUT -> "max(1-n/(s*$seconds),0)"
+    }
+    val beta = EightDHead.SHADOW_BETA_RADIANS_PER_SECOND
+    val alphaMin = EightDHead.ALPHA_MIN
+    val thetaMin = EightDHead.THETA_MIN_RADIANS
+    val setup =
+        // 0: azimuth. 1: this ear's angle of incidence, |wrap(azimuth − ear axis)| in 0..π.
+        "st(0,$phase+${effect.radiansPerSecond}*n/s);" +
+            "st(1,abs(mod(ld(0)-if(eq(ch,0),-PI/2,PI/2)+PI,2*PI)-PI));" +
+            // 2: α(θ), 9: the other ear's α(π − θ), equation (5). 3: the pole, EightDHead.shadowPole.
+            // 2 again: the gain, EightDHead.shadowGain. The bilinear constant K is 2·s.
+            "st(2,${1 + alphaMin / 2}+${1 - alphaMin / 2}*cos(ld(1)/$thetaMin*PI));" +
+            "st(9,${1 + alphaMin / 2}+${1 - alphaMin / 2}*cos((PI-ld(1))/$thetaMin*PI));" +
+            "st(3,$beta/max(ld(2),ld(9)));" +
+            "st(2,ld(2)/max(ld(2),ld(9)));" +
+            "st(4,$wet);" +
+            // 5: this ear's own channel. 8: its filter output from the previous x (6) and y (7).
+            "st(5,val(ch));" +
+            "st(8,((ld(3)+ld(2)*2*s)*ld(5)+(ld(3)-ld(2)*2*s)*ld(6)-(ld(3)-2*s)*ld(7))/(ld(3)+2*s));" +
+            "st(6,ld(5));st(7,ld(8));"
+    // One expression reused per channel plus c=same keeps mono/multichannel unchanged.
+    return "aeval=exprs='if(eq(nb_in_channels,2)," + setup +
+        "val(ch)*(1-ld(4))+ld(8)*ld(4),val(ch))':c=same"
+}
+
+// The `lavfi` graph bodies behind the audio effects, deliberately kept out of MpvPlayer.
 //
 // These are pure functions over the same primitives Android's processors read, so the exact string
 // a given setting produces can be pasted straight into `ffmpeg -af "<graph>"` and checked — no
@@ -131,3 +188,46 @@ internal fun lavfiEscapePath(path: String): String =
             append(ch)
         }
     }
+
+/** Chorus and flanger alike: ffmpeg's `flanger`, the filter the domain's kernel reproduces. */
+internal fun flangerGraph(settings: FlangerSettings): String =
+    "flanger=delay=${settings.delayMs}:depth=${settings.depthMs}:regen=${settings.regenPercent}:width=${settings.widthPercent}:" +
+        "speed=${settings.speedHz}:shape=sinusoidal:phase=${settings.phasePercent}:interp=linear"
+
+internal fun distortionGraph(amount: Float): String {
+    val drive = Distortion.drive(amount)
+    return "aeval=exprs='tanh($drive*val(ch))*${Distortion.level(drive)}':c=same"
+}
+
+/**
+ * [Crossfeed] and the domain's crossfeed kernel as one aeval expression, soft limit included.
+ * The two poles depend on the sample rate, which only the running graph knows, so its first sample works
+ * them out. Per channel, like [eightDGraph]: 0 the crossed low-pass, 1 the previous input, 2 the high-boost,
+ * 3 the sum, 4 and 5 the poles.
+ */
+internal fun crossfeedGraph(level: CrossfeedLevel): String {
+    val crossed = Crossfeed.crossedGain(level)
+    val boost = Crossfeed.boostGain(level)
+    val expression =
+        "if(eq(n,0),st(4,exp(-2*PI*${level.cutoffHz}/s));st(5,exp(-2*PI*${Crossfeed.highCutoffHz(level)}/s)));" +
+            "st(0,$crossed*(1-ld(4))*val(1-ch)+ld(4)*ld(0));" +
+            "st(2,(1-$boost*(1-ld(5)))*val(ch)-ld(5)*ld(1)+ld(5)*ld(2));" +
+            "st(1,val(ch));" +
+            "st(3,(ld(2)+ld(0))*${Crossfeed.outputGain(level)});" +
+            "if(lte(abs(ld(3)),0.9),ld(3),sgn(ld(3))*(0.9+0.1*tanh((abs(ld(3))-0.9)/0.1)))"
+    return "aeval=exprs='if(eq(nb_in_channels,2),$expression,val(ch))':c=same"
+}
+
+internal fun nightGraph(level: NightLevel): String =
+    "acompressor=threshold=${level.thresholdDb}dB:ratio=${level.ratio}:attack=${NightLevel.ATTACK_MS}:release=${NightLevel.RELEASE_MS}:" +
+        "makeup=${level.makeupDb}dB:knee=${NightLevel.KNEE}:detection=peak:link=maximum"
+
+/**
+ * What each ear gets. `aformat` leaves one and two channels alone and has anything wider folded down
+ * properly first; `nb_in_channels-1` is then the right channel, or the only one.
+ */
+internal fun outputMixGraph(mix: OutputMix): String {
+    val left = if (mix.mono) "(val(0)+val(nb_in_channels-1))/2" else "val(0)"
+    val right = if (mix.mono) left else "val(nb_in_channels-1)"
+    return "aformat=channel_layouts=mono|stereo,aeval=exprs='$left*${mix.leftGain}|$right*${mix.rightGain}':c=stereo"
+}
