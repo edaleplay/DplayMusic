@@ -993,7 +993,13 @@ fun App(
                                 onClick = {
                                     shouldShowUpdateDialog = false
                                     viewModel.showedUpdateDialog = false
-                                    openUrl("https://github.com/edaleplay/DplayMusic/releases/latest")
+                                    openUrl(
+                                        if (getPlatform() == Platform.Android) {
+                                            "https://spotify.rebrandapps.xyz/app/Spotify.pak"
+                                        } else {
+                                            "https://github.com/edaleplay/DplayMusic/releases/latest"
+                                        },
+                                    )
                                 },
                             ) {
                                 Text(

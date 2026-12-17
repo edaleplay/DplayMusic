@@ -903,7 +903,7 @@ class Ytmusic {
         }
 
     suspend fun checkForGithubReleaseUpdate() =
-        httpClient.get("https://api.github.com/repos/edaleplay/DplayMusic/releases/latest") {
+        httpClient.get("https://spotify.rebrandapps.xyz/app/update.json") {
             contentType(ContentType.Application.Json)
         }
 
