@@ -26,6 +26,7 @@ import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import com.eygraber.uri.toKmpUriOrNull
+import com.maxrave.simpmusic.access.AccessGate
 import com.maxrave.common.FIRST_TIME_MIGRATION
 import com.maxrave.common.SELECTED_LANGUAGE
 import com.maxrave.common.STATUS_DONE
@@ -276,9 +277,11 @@ class MainActivity : AppCompatActivity() {
         }
         viewModel.getLocation()
 
-        if (!BuildConfig.DEBUG) viewModel.checkOfficialBuild(packageName, signingCertSha256())
+        // DplayMusic: SimpMusic's official-build check (package + F-Droid key) does not apply to this build.
         setContent {
-            App(viewModel)
+            AccessGate {
+                App(viewModel)
+            }
         }
     }
 

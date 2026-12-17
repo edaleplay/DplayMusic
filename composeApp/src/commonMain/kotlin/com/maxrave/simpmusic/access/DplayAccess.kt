@@ -1,25 +1,44 @@
 package com.maxrave.simpmusic.access
 
 import com.maxrave.logger.Logger
-import com.maxrave.simpmusic.machineId
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
 import kotlinx.coroutines.withContext
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toLocalDateTime
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
-import java.net.URI
-import java.net.URLEncoder
-import java.net.http.HttpClient
-import java.net.http.HttpRequest
-import java.net.http.HttpResponse
-import java.time.Duration
-import java.time.LocalDate
-import java.util.UUID
-import java.util.prefs.Preferences
+import kotlin.time.Clock
+
+/** Small key/value store kept by each platform (Preferences on Desktop, SharedPreferences on Android). */
+internal expect object AccessStore {
+    fun get(key: String): String?
+
+    fun put(
+        key: String,
+        value: String,
+    )
+
+    fun remove(key: String)
+}
+
+/** Stable id of this device, sent to the panel so it can count devices per code. */
+internal expect fun accessDeviceId(): String
+
+/** POSTs an already form-encoded body and returns (HTTP status, body). Blocking; called on IO. */
+internal expect fun accessPost(
+    url: String,
+    formBody: String,
+    userAgent: String,
+): Pair<Int, String>
+
+internal expect val accessUserAgent: String
 
 /**
- * DplayMusic access control: the same panel API the Android app uses.
+ * DplayMusic access control against the panel API.
  *
  * Request: `POST code=<code>&device_id=<id>` (form-urlencoded).
  * Response: `{ "ok": bool, "reason": "not_found|expired|max_devices_reached|db_not_found|server_error",
@@ -31,17 +50,6 @@ object DplayAccess {
 
     private const val KEY_CODE = "saved_code"
     private const val KEY_EXPIRES = "expires_at"
-    private const val KEY_DEVICE = "device_id"
-
-    private val prefs: Preferences by lazy { Preferences.userRoot().node("DplayMusic/Access") }
-
-    private val http: HttpClient by lazy {
-        HttpClient
-            .newBuilder()
-            .connectTimeout(Duration.ofSeconds(15))
-            .followRedirects(HttpClient.Redirect.NORMAL)
-            .build()
-    }
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
@@ -62,57 +70,39 @@ object DplayAccess {
     }
 
     val savedCode: String?
-        get() = prefs.get(KEY_CODE, null)?.takeIf { it.isNotBlank() }
+        get() = AccessStore.get(KEY_CODE)?.takeIf { it.isNotBlank() }
 
     /** Expiry date stored by the last successful validation, if any. */
     val savedExpiresAt: String?
-        get() = prefs.get(KEY_EXPIRES, null)?.takeIf { it.isNotBlank() }
+        get() = AccessStore.get(KEY_EXPIRES)?.takeIf { it.isNotBlank() }
 
     fun clear() {
-        prefs.remove(KEY_CODE)
-        prefs.remove(KEY_EXPIRES)
-        runCatching { prefs.flush() }
-    }
-
-    /**
-     * A stable id for this computer: a hash of the OS machine id when available, otherwise a random id
-     * persisted on first use. Blocking.
-     */
-    private fun deviceId(): String {
-        prefs.get(KEY_DEVICE, null)?.takeIf { it.isNotBlank() }?.let { return it }
-        val id = "pc-" + (machineId()?.take(24) ?: UUID.randomUUID().toString().replace("-", "").take(24))
-        prefs.put(KEY_DEVICE, id)
-        runCatching { prefs.flush() }
-        return id
+        AccessStore.remove(KEY_CODE)
+        AccessStore.remove(KEY_EXPIRES)
     }
 
     /** True when [date] (yyyy-MM-dd…) is today or later. Unparseable dates count as valid. */
     fun isNotExpired(date: String?): Boolean {
-        if (date.isNullOrBlank()) return true
-        return runCatching { !LocalDate.parse(date.trim().take(10)).isBefore(LocalDate.now()) }.getOrDefault(true)
+        val day = date?.trim()?.take(10) ?: return true
+        if (!Regex("""\d{4}-\d{2}-\d{2}""").matches(day)) return true
+        val today =
+            Clock.System
+                .now()
+                .toLocalDateTime(TimeZone.currentSystemDefault())
+                .date
+                .toString()
+        return day >= today
     }
 
     suspend fun validate(code: String): Result =
         withContext(Dispatchers.IO) {
             val trimmed = code.trim()
             try {
-                val body =
-                    "code=" + URLEncoder.encode(trimmed, "UTF-8") +
-                        "&device_id=" + URLEncoder.encode(deviceId(), "UTF-8")
-                val request =
-                    HttpRequest
-                        .newBuilder(URI.create(API_URL))
-                        .timeout(Duration.ofSeconds(20))
-                        .header("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-                        .header("Accept", "application/json")
-                        .header("Cache-Control", "no-cache")
-                        .header("User-Agent", "DplayMusicDesktop")
-                        .POST(HttpRequest.BodyPublishers.ofString(body))
-                        .build()
-                val response = http.send(request, HttpResponse.BodyHandlers.ofString())
-                Logger.i(TAG, "HTTP ${response.statusCode()}")
+                val body = "code=" + formEncode(trimmed) + "&device_id=" + formEncode(accessDeviceId())
+                val (status, text) = accessPost(API_URL, body, accessUserAgent)
+                Logger.i(TAG, "HTTP $status")
                 val obj: JsonObject =
-                    runCatching { json.parseToJsonElement(response.body()).jsonObject }.getOrNull()
+                    runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull()
                         ?: return@withContext Result.Denied("Respuesta inválida del servidor.", clearCode = false)
                 val ok = obj["ok"].asBoolean()
                 val reason = obj["reason"].asString().orEmpty()
@@ -120,9 +110,8 @@ object DplayAccess {
                 val daysLeft = obj["days_left"].asString()?.toIntOrNull()
                 Logger.i(TAG, "ok=$ok reason=$reason expires=$expiresAt daysLeft=$daysLeft")
                 if (ok && isNotExpired(expiresAt)) {
-                    prefs.put(KEY_CODE, trimmed)
-                    prefs.put(KEY_EXPIRES, expiresAt)
-                    runCatching { prefs.flush() }
+                    AccessStore.put(KEY_CODE, trimmed)
+                    AccessStore.put(KEY_EXPIRES, expiresAt)
                     Result.Granted(expiresAt, daysLeft)
                 } else {
                     when (reason) {
@@ -140,14 +129,30 @@ object DplayAccess {
                     }
                 }
             } catch (e: Exception) {
-                Logger.w(TAG, "Connection error: ${e.javaClass.simpleName}")
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                Logger.w(TAG, "Connection error: ${e::class.simpleName}")
                 Result.NetworkError("Error de conexión con el servidor.\nRevisa tu internet e inténtalo de nuevo.")
             }
         }
 
-    private fun kotlinx.serialization.json.JsonElement?.asString(): String? = (this as? JsonPrimitive)?.content
+    /** application/x-www-form-urlencoded encoding of one value (UTF-8). */
+    private fun formEncode(value: String): String {
+        val sb = StringBuilder()
+        for (b in value.encodeToByteArray()) {
+            val c = b.toInt() and 0xFF
+            val ch = c.toChar()
+            when {
+                ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '-' || ch == '_' || ch == '.' || ch == '*' -> sb.append(ch)
+                ch == ' ' -> sb.append('+')
+                else -> sb.append('%').append("0123456789ABCDEF"[c shr 4]).append("0123456789ABCDEF"[c and 0xF])
+            }
+        }
+        return sb.toString()
+    }
 
-    private fun kotlinx.serialization.json.JsonElement?.asBoolean(): Boolean {
+    private fun JsonElement?.asString(): String? = (this as? JsonPrimitive)?.content
+
+    private fun JsonElement?.asBoolean(): Boolean {
         val p = this as? JsonPrimitive ?: return false
         return when (p.content.lowercase()) {
             "true", "1", "yes" -> true

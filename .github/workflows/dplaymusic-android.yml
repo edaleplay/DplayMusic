@@ -1,0 +1,90 @@
+name: DplayMusic Android (APK)
+
+# Builds the DplayMusic Android APK (FOSS flavor, no Sentry), signed with the DplayMusic key so it
+# installs as an update over the earlier DplayMusic APK (package com.maxrave.spotub).
+#
+# Run it from Actions → "Run workflow", or push a tag like v2.8.0 to also attach the APKs to a
+# GitHub Release.
+#
+# Required secrets:
+#   DPLAY_KEYSTORE_BASE64    base64 of dplaymusic.jks
+#   DPLAY_KEYSTORE_PASSWORD  keystore and key password
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    name: Build signed APK
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: 21
+          distribution: "microsoft"
+          cache: 'gradle'
+
+      - name: Restore the signing key
+        env:
+          DPLAY_KEYSTORE_BASE64: ${{ secrets.DPLAY_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$DPLAY_KEYSTORE_BASE64" ]; then
+            echo "::error::Missing secret DPLAY_KEYSTORE_BASE64 (base64 of dplaymusic.jks)"
+            exit 1
+          fi
+          echo "$DPLAY_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/dplaymusic.jks"
+          echo "DPLAY_KEYSTORE_PATH=$RUNNER_TEMP/dplaymusic.jks" >> "$GITHUB_ENV"
+
+      - name: FOSS build flavor (no Sentry / Last.fm / Cast secrets needed)
+        run: |
+          echo "" >> ./gradle.properties
+          echo "isFullBuild=false" >> ./gradle.properties
+          touch ./local.properties
+
+      - name: Generate aboutLibraries.json
+        run: ./gradlew exportLibraryDefinitions
+
+      - name: Build release APK
+        env:
+          DPLAY_KEYSTORE_PASSWORD: ${{ secrets.DPLAY_KEYSTORE_PASSWORD }}
+          DPLAY_KEY_ALIAS: dplaymusic
+        run: ./gradlew :androidApp:assembleRelease --stacktrace
+
+      - name: Rename APKs
+        run: |
+          mkdir -p out
+          VERSION=$(grep '^version-name' gradle/libs.versions.toml | cut -d'"' -f2)
+          cd androidApp/build/outputs/apk/release
+          ls -la
+          for f in *.apk; do
+            abi=$(echo "$f" | sed -E 's/^androidApp-(.*)-release.*\.apk$/\1/')
+            case "$abi" in
+              universal) cp "$f" "../../../../../out/DplayMusic-$VERSION.apk" ;;
+              *) cp "$f" "../../../../../out/DplayMusic-$VERSION-$abi.apk" ;;
+            esac
+          done
+          ls -la ../../../../../out
+
+      - name: Upload APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: DplayMusic-Android
+          path: out/*.apk
+
+      - name: Attach to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: out/*.apk

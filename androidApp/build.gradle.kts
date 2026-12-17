@@ -22,7 +22,8 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.maxrave.simpmusic"
+        // DplayMusic keeps the package of the earlier DplayMusic APK, so this installs as an update.
+        applicationId = "com.maxrave.spotub"
         minSdk = 26
         targetSdk = 36
         versionCode =
@@ -85,8 +86,22 @@ android {
         }
     }
 
+    signingConfigs {
+        // DplayMusic release key, handed in by CI (see .github/workflows/dplaymusic-android.yml).
+        val ksPath = System.getenv("DPLAY_KEYSTORE_PATH")
+        if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
+            create("dplay") {
+                storeFile = file(ksPath)
+                storePassword = System.getenv("DPLAY_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("DPLAY_KEY_ALIAS") ?: "dplaymusic"
+                keyPassword = System.getenv("DPLAY_KEY_PASSWORD") ?: System.getenv("DPLAY_KEYSTORE_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
+            signingConfigs.findByName("dplay")?.let { signingConfig = it }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

@@ -5,4 +5,5 @@
     <color name="ic_launcher_minimalism_light_background">#FDFDFD</color>
     <color name="ic_launcher_minimalism_dark_background">#090909</color>
     <color name="ic_launcher_pixel_background">#101010</color>
+    <color name="dplay_brand">#FFDC023E</color>
 </resources>
